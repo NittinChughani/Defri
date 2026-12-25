@@ -1,2 +1,2 @@
 # Defri
-A desktop assistant for screen guidance, voice interaction, and computer control.
+A desktop assistant for Screen guidance, Voice interaction, and computer control.
