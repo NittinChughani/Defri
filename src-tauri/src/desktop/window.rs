@@ -109,7 +109,11 @@ pub fn foreground() -> Option<Target> {
 fn identify_window(h: HWND) -> Option<Target> {
     let (id, pid) = identity(h)?;
     unsafe {
-        if h == GetShellWindow()
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as _, std::mem::size_of::<u32>() as u32);
+        if cloaked != 0 || h == GetShellWindow()
             || h == GetDesktopWindow()
             || !IsWindowVisible(h).as_bool()
             || !IsWindowEnabled(h).as_bool()
@@ -608,9 +612,17 @@ mod tests {
         let gate = Gate::default();
         let id = gate.start();
         // A missing WM_ACTIVATE handle must not erase the bar's captured app.
-        remember(HWND(target.id as _));
-        remember(HWND::default());
-        assert_eq!(previous_window().as_ref(),Some(&target));
+        unsafe {
+            let bar = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("Focus transfer test"),
+                WS_POPUP, 0, 0, 100, 25, None, None, None, None).unwrap();
+            remember_activation(bar);
+            for previous in [target.id, 0] {
+                SendMessageTimeoutW(bar, WM_ACTIVATE, WPARAM(1), LPARAM(previous),
+                    SMTO_ABORTIFHUNG, 250, None);
+            }
+            assert_eq!(previous_window().as_ref(),Some(&target));
+            DestroyWindow(bar).unwrap();
+        }
         let cursor = || {
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt).unwrap() };

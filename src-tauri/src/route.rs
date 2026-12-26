@@ -185,7 +185,7 @@ impl Request {
         if matches!(words.as_str(), "stop" | "cancel" | "never mind" | "nevermind" | "turn off guide mode" | "turn off guide only") {
             return false;
         }
-        uncertain || (!self.advisory() && !self.follow_up() && !matches!(self.direct(),Ok(Some(_))))
+        uncertain || matches!(self.direct().ok().flatten().as_deref(), Some([Action::Installed {..}])) || (!self.advisory() && !self.follow_up() && !matches!(self.direct(),Ok(Some(_))))
     }
     pub fn follow_up(&self) -> bool {
         matches!(
@@ -248,11 +248,11 @@ pub fn reconcile(first: &str, second: &str) -> Result<String> {
         return Err("The two readings disagree. Check the words before continuing.".into());
     }
     if let Some(old) = original {
-        if revised.as_ref() != Some(&old) {
+        if a.named_window() != b.named_window() || revised.as_ref() != Some(&old) {
             return Err("I heard two different commands. Nothing was run.".into());
         }
     } else if a.launch_intent() && !matches!(revised.as_deref(),
-        Some([Action::Launch {..} | Action::Browse {..} | Action::Browser {..} | Action::Switch {..}])) {
+        Some([Action::Launch {..} | Action::Installed {..} | Action::Browse {..} | Action::Browser {..} | Action::Switch {..}])) {
         return Err("I couldn’t confirm the app or website. No window was changed.".into());
     }
     Ok(second.to_string())
@@ -375,7 +375,7 @@ const SITES: &[(&str, &str)] = &[
 
 pub fn routine(a: &Action) -> bool {
     match a {
-        Action::Launch { .. } | Action::Switch { .. } | Action::Focus { .. }
+        Action::Launch { .. } | Action::Installed { .. } | Action::Switch { .. } | Action::Focus { .. }
         | Action::Inspect {} => true,
         Action::Browse { url } | Action::Browser { url, .. } =>
             SITES.iter().any(|(_, host)| url == &format!("https://{host}/")),
@@ -469,6 +469,11 @@ fn web(s: &str, p: &str) -> Result<Option<Action>> {
                         return Ok(Some(action));
                     }
                 }
+            }
+            if browser == "Browser" && matches!(lead, "open " | "launch " | "start " | "bring up ")
+                && !SITES.iter().any(|(alias,_)| *alias == name) && !name.contains(" dot ")
+                && crate::core::program_name(name) {
+                return Ok(Some(Action::Installed {app:name.to_string()}));
             }
             return destination(&words[lead.len()..], browser).map(Some);
         }
@@ -791,7 +796,8 @@ mod tests {
     }
     #[test]
     fn no_window_fallback_for_unknown_launches() {
-        for phrase in ["open unfamiliar app", "open instagram in unknown", "open in star gram in brave", "open file:///abc", "launch brave and close the window", "could you open the mail app", "minimize unknown"] {
+        assert_eq!(routed("open Example Editor"), [Action::Installed {app:"example editor".into()}]);
+        for phrase in ["open instagram in unknown", "open in star gram in brave", "open file:///abc", "launch brave and close the window", "open Example and delete", "minimize unknown"] {
             assert!(Request::new(phrase).direct().is_err(),"{phrase}");
         }
         for phrase in ["open https://example.org/path", "close the window", "click submit", "type hello", "search for cat videos"] {
@@ -855,7 +861,7 @@ mod tests {
         }
         assert!(!menu.0.iter().any(|a| matches!(
             a,
-            Action::Launch { .. } | Action::Browser { .. } | Action::Type { .. }
+            Action::Launch { .. } | Action::Installed { .. } | Action::Browser { .. } | Action::Type { .. }
         )));
         let mut body = json!({"messages":[{},{"content":[]}]});
         menu.constrain(&mut body);

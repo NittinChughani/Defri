@@ -12,6 +12,7 @@ pub type Result<T> = std::result::Result<T, String>;
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
     Launch { app: String },
+    Installed { app: String },
     Window { op: WindowOp },
     Switch { app: String },
     Browse { url: String },
@@ -92,7 +93,7 @@ impl Permissions {
         let allowed = match action {
             Action::Answer { .. } => true,
             Action::Window { .. } | Action::Switch { .. } => self.window,
-            Action::Launch { .. } => self.launch,
+            Action::Launch { .. } | Action::Installed { .. } => self.launch,
             Action::Browse { .. } => self.browse,
             Action::Browser { .. } => self.browse && self.launch,
             Action::Note { .. } => self.note,
@@ -124,11 +125,11 @@ impl Action {
                 "Notepad" | "Calculator" | "Settings" | "Paint" | "File Explorer" |
                 "Chrome" | "Brave" | "Edge" | "Firefox" | "VS Code" | "Word" |
                 "Excel" | "PowerPoint" | "Spotify" | "Task Manager" | "Snipping Tool"),
+            Self::Installed { app } => program_name(app),
             Self::Browse { url } => safe_site(url),
             Self::Browser { app, url } => {
                 matches!(app.as_str(), "Browser" | "Chrome" | "Edge" | "Firefox" | "Brave")
                     && safe_site(url)
-
             }
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
             Self::Inspect {} | Self::Window { .. } => true,
@@ -143,6 +144,14 @@ impl Action {
         )
     }
 }
+pub fn program_name(name: &str) -> bool {
+    (2..=90).contains(&name.len()) && name.chars().all(|c|
+        c.is_alphanumeric() || matches!(c, ' ' | '+' | '-' | '(' | ')'))
+        && !name.to_ascii_lowercase().split_whitespace().any(|word| matches!(word,
+            "in" | "using" | "on" | "with" | "and" | "then" | "via" | "install" |
+            "remove" | "uninstall" | "setup" | "repair" | "delete" | "update"))
+}
+
 fn safe_site(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;

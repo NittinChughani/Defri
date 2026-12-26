@@ -49,6 +49,7 @@ const titles = {
   window: "Window control",
   switch: "Switch to app",
   launch: "Launch app",
+  installed: "Open installed app",
   browse: "Open website",
   browser: "Open in browser",
   type: "Type in blank Notepad",

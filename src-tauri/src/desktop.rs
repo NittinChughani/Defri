@@ -1,4 +1,5 @@
 pub mod window;
+mod programs;
 // Capture requires an attachment. Direct named commands can target a permitted active app.
 use crate::core::{save_new, Action, Gate, Result};
 use serde::{Deserialize, Serialize};
@@ -475,6 +476,7 @@ pub fn execute(
             background,
         ),
         Action::Launch { app } => launch(&app,gate,id),
+        Action::Installed { app } => programs::launch(&app,gate,id),
         Action::Browse { url } => {
             open(&url)?;
             Ok(format!("Sent {} to your browser", url[8..].split('/').next().unwrap_or("site")))
