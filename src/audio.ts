@@ -27,6 +27,7 @@ type Events = {
   meter: (peak: number) => void;
   chunk?: (audio: string) => void;
   hold: boolean;
+  unfinished: () => boolean;
   done: (audio: () => string) => void;
   error: (message: string) => void;
 };
@@ -105,7 +106,9 @@ export function record(events: Events): Recorder {
         pcm.set(data, size);
         size += data.length;
         if (
-          (!events.hold && quiet >= (events.chunk ? 5 : 11) && voice >= 3) ||
+          (!events.hold &&
+            quiet >= (events.chunk ? (events.unfinished() ? 12 : 6) : 11) &&
+            voice >= 3) ||
           (voice < 3 && size >= 160000)
         ) {
           finish();

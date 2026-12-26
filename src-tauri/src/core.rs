@@ -118,14 +118,17 @@ impl Action {
         let valid = match self {
             Self::Switch { app } => matches!(
                 app.as_str(),
-                "Chrome" | "Edge" | "Firefox" | "Notepad" | "Calculator"
+                "Chrome" | "Edge" | "Firefox" | "Brave" | "Notepad" | "Calculator"
             ),
-            Self::Launch { app } => matches!(app.as_str(), "Notepad" | "Calculator" | "Settings"),
+            Self::Launch { app } => matches!(app.as_str(),
+                "Notepad" | "Calculator" | "Settings" | "Paint" | "File Explorer" |
+                "Chrome" | "Brave" | "Edge" | "Firefox" | "VS Code" | "Word" |
+                "Excel" | "PowerPoint" | "Spotify" | "Task Manager" | "Snipping Tool"),
             Self::Browse { url } => safe_site(url),
             Self::Browser { app, url } => {
-                matches!(app.as_str(), "Browser" | "Chrome" | "Edge" | "Firefox")
+                matches!(app.as_str(), "Browser" | "Chrome" | "Edge" | "Firefox" | "Brave")
                     && safe_site(url)
-                    && url.starts_with("https://www.google.com/")
+
             }
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
             Self::Inspect {} | Self::Window { .. } => true,
@@ -201,6 +204,7 @@ pub fn quick(prompt: &str) -> Option<Action> {
     if let Some(name) = command.strip_prefix("switch to ") {
         let app = match name {
             "chrome" | "google chrome" => Some("Chrome"),
+            "brave" | "brave browser" => Some("Brave"),
             "firefox" | "mozilla firefox" => Some("Firefox"),
             "edge" | "microsoft edge" => Some("Edge"),
             "note pad" | "notepad" => Some("Notepad"),

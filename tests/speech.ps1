@@ -8,4 +8,7 @@ try {
     $voice.SetOutputToNull()
     $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "window.wav"), $format)
     $voice.Speak("Minimize the window.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "browser.wav"), $format)
+    $voice.Speak("Open Instagram in Brave.")
 } finally { $voice.Dispose() }

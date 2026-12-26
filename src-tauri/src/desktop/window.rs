@@ -17,6 +17,14 @@ fn identity(h: HWND) -> Option<(isize, u32)> {
     }
     (pid != 0 && pid != std::process::id()).then_some((h.0 as isize, pid))
 }
+fn remember(h: HWND) {
+    if let Some(pair) = identity(h) {
+        *PREVIOUS.lock().unwrap() = Some(pair);
+    }
+}
+pub fn remember_foreground() {
+    remember(unsafe { GetForegroundWindow() });
+}
 pub fn remember_activation(h: HWND) {
     // WM_ACTIVATE supplies the window losing focus when the bar is clicked.
     // Remember only the handle and PID. No polling, global hook or title history.
@@ -28,10 +36,12 @@ pub fn remember_activation(h: HWND) {
         _: usize,
         _: usize,
     ) -> LRESULT {
-        if msg == WM_ACTIVATE && w.0 & 0xffff != 0 {
-            if let Ok(mut prev) = PREVIOUS.lock() {
-                *prev = identity(HWND(l.0 as _));
-            }
+        if msg == WM_MOUSEACTIVATE {
+            // This precedes the WebView taking focus. WM_ACTIVATE alone may
+            // carry a null previous HWND on transitions between input queues.
+            remember_foreground();
+        } else if msg == WM_ACTIVATE && w.0 & 0xffff != 0 {
+            remember(HWND(l.0 as _));
         }
         DefSubclassProc(h, msg, w, l)
     }
@@ -51,21 +61,49 @@ pub fn last_input() -> Result<u32> {
         .map_err(|e| e.to_string())?;
     Ok(info.dwTime)
 }
+fn previous_window() -> Option<Target> {
+    let pair = (*PREVIOUS.lock().ok()?)?;
+    let h = HWND(pair.0 as _);
+    if identity(h) != Some(pair) || unsafe {IsIconic(h)}.as_bool() {
+        return None;
+    }
+    identify_window(h)
+}
+
+// Use the first eligible app behind the bar only when Defri itself owns focus.
+// Never substitute some other window while an external app owns focus.
+fn behind_bar() -> Option<Target> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        if IsIconic(h).as_bool() || GetWindowLongW(h, GWL_EXSTYLE) as u32
+            & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+            return BOOL(1);
+        }
+        if let Some(t) = identify_window(h) {
+            *(data.0 as *mut Option<Target>) = Some(t);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found: Option<Target> = None;
+    unsafe { let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut _ as isize)); }
+    found
+}
+
 pub fn foreground() -> Option<Target> {
     unsafe {
         let h = GetForegroundWindow();
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let (handle, pid) = if pid == std::process::id() {
-            (*PREVIOUS.lock().ok()?)?
-        } else {
-            identity(h)?
-        };
-        let h = HWND(handle as _);
-        if identity(h) != Some((handle, pid)) || IsIconic(h).as_bool() {
-            return None;
+        if pid == std::process::id() {
+            return previous_window().or_else(behind_bar);
         }
-        identify_window(h)
+        if h.0.is_null() {
+            return previous_window();
+        }
+        if IsIconic(h).as_bool() {return None;}
+        let t = identify_window(h)?;
+        remember(h);
+        Some(t)
     }
 }
 fn identify_window(h: HWND) -> Option<Target> {
@@ -106,7 +144,7 @@ pub fn resolve(op: WindowOp, selected: Option<Target>, active: Option<Target>) -
             }
         }
     }
-    let t = active.ok_or("Activate an app first, then press Ctrl + Shift + Space.")?;
+    let t = active.ok_or("No visible app window found. Name the app you want to control.")?;
     if foreground().as_ref() != Some(&t) {
         return Err("The active window changed. Try again.".into());
     }
@@ -131,7 +169,7 @@ fn navigate(
 ) -> Result<String> {
     use WindowOp::*;
     unsafe {
-        if !matches!(op, Up | Down) && !matches!(t.app.as_str(), "Chrome" | "Edge" | "Firefox") {
+        if !matches!(op, Up | Down) && !matches!(t.app.as_str(), "Chrome" | "Edge" | "Firefox" | "Brave") {
             return Err("Tab and history controls need a supported browser.".into());
         }
         if background && !matches!(op, Up | Down) {
@@ -569,6 +607,10 @@ mod tests {
             .expect("test window");
         let gate = Gate::default();
         let id = gate.start();
+        // A missing WM_ACTIVATE handle must not erase the bar's captured app.
+        remember(HWND(target.id as _));
+        remember(HWND::default());
+        assert_eq!(previous_window().as_ref(),Some(&target));
         let cursor = || {
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt).unwrap() };

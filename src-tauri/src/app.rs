@@ -140,7 +140,7 @@ async fn speech(app: AppHandle, id: u64, text: String, rate: i32) -> Result<()> 
     .map_err(err)?
 }
 #[tauri::command]
-async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool) -> Result<String> {
+async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool) -> Result<Value> {
     if audio.len() > 12000 {
         return Err("Audio block too large.".into());
     }
@@ -154,13 +154,20 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
             *lock = Some(Worker::start(&root(&app)?)?);
         }
         let Some(token) = id else {
-            return Ok(String::new());
+            return Ok(Value::Null);
         };
         state.gate.check(token)?;
 
         let engine = lock.as_mut().unwrap();
         let start = std::time::Instant::now();
-        let result = engine.push(token, audio, end);
+        let result = engine.push(token, audio, end).map(|text| {
+            if end {
+                let retry = crate::route::Request::new(&text).needs_second_pass(engine.uncertain);
+                json!({"text":text,"retry":retry})
+            } else {
+                Value::String(text)
+            }
+        });
         if end || result.is_err() {
             state
                 .timings
@@ -202,7 +209,7 @@ async fn install_pack(app: AppHandle, index: usize) -> Result<()> {
     .map_err(err)?
 }
 #[tauri::command]
-async fn transcribe(app: AppHandle, id: u64, audio: String, language: String) -> Result<String> {
+async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<String> {
     if !pack_status(app.clone())?[0] {
         return Err("Add multilingual speech in Settings → Downloads, or select English.".into());
     }
@@ -219,6 +226,9 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String) ->
     };
     let result = task.await.map_err(err)?;
     state.gate.check(id)?;
+    if let Some(original) = first {
+        return crate::route::reconcile(&original,&result?);
+    }
     result
 }
 #[tauri::command]
@@ -331,7 +341,7 @@ async fn plan(
     };
     if guide && direct.is_some() {
         return Ok(
-            json!({"kind":"answer","text":"Guide only is on. Say “turn off guide mode” or switch off Guide only in Access, then repeat the command."}),
+            json!({"kind":"answer","text":"Guide only is on. Say “turn off guide mode” or switch off Guide only in the bar menu, then repeat the command."}),
         );
     }
     let mut binding = None;
@@ -363,6 +373,21 @@ async fn plan(
             if binding.is_some() {
                 direct = None;
             }
+        }
+    }
+    if let Some([Action::Switch {app: name}]) = direct.as_deref() {
+        if !background && target.is_none() && allow.window &&
+            !desktop::list().iter().any(|t| t.app == *name) {
+            direct = Some(vec![Action::Launch {app:name.clone()}]);
+        }
+    }
+    if let Some((_,name)) = request.named_window().filter(|_| !guide && allow.window) {
+        if target.as_ref().is_some_and(|t| t.app != name) {
+            return Err("The selected window belongs to a different app.".into());
+        }
+        if target.is_none() {
+            target = Some(desktop::list().into_iter().find(|t| t.app == name)
+                .ok_or_else(|| format!("No {name} window is open."))?);
         }
     }
     let planning = !guide && !request.advisory() && direct.is_none();
@@ -461,6 +486,9 @@ async fn plan(
     }
     let action = steps[0].clone();
     let mut response = serde_json::to_value(&action).map_err(err)?;
+    if !planning && crate::route::routine(&action) {
+        response["instant"] = json!(true);
+    }
     if let Action::Switch { app: requested } = &action {
         let chosen = if let Some(t) = target {
             if t.app != *requested {
@@ -468,14 +496,8 @@ async fn plan(
             }
             t
         } else {
-            let mut candidates = desktop::list().into_iter().filter(|t| t.app == *requested);
-            let first = candidates
-                .next()
-                .ok_or("No matching open window. Launch the app first.")?;
-            if candidates.next().is_some() {
-                return Err("Several windows match. Attach the one you want.".into());
-            }
-            first
+            desktop::list().into_iter().find(|t| t.app == *requested)
+                .ok_or("This app closed during the request.")?
         };
         response["name"] = json!(chosen.title);
         response["instant"] = json!(true);
@@ -694,6 +716,7 @@ pub fn run() {
                         let _ = app.emit("release", ());
                     }
                     if e.state == ShortcutState::Pressed {
+                        desktop::window::remember_foreground();
                         if let Some(w) = app.get_webview_window("main") {
                             if w.is_minimized().unwrap_or(false) {
                                 let _ = w.unminimize();
