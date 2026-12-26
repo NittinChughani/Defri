@@ -28,6 +28,10 @@ async function desktop(page: Page) {
             return [{ app: "Notepad", title: "Document", id: 2, pid: 3 }];
           if (cmd === "begin") return 1;
           if (cmd === "pack_status") return [true, true, true];
+          if (cmd === "stream_audio" && data.id && (window as any).brokenWorker)
+            throw "English speech engine stopped";
+          if (cmd === "transcribe" && (window as any).brokenWorker)
+            return "minimize the window";
           if (cmd === "stream_audio") return "Open Calculator.";
           if (cmd === "transcribe") throw Error("Unnecessary full turn");
           if (cmd === "plan") {
@@ -359,4 +363,29 @@ test("a fresh review is needed for the next observed control", async ({
         .map((r: any) => r.data.step),
     ),
   ).toEqual([0, 1]);
+});
+
+test("a failed English worker retries locally once and recovered actions require review", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    (window as any).brokenWorker = true;
+  });
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(button(page, "Approve once")).toBeVisible();
+  expect(await count(page, "transcribe")).toBe(1);
+  expect(await count(page, "approve")).toBe(0);
+  expect(
+    await page.evaluate(
+      () =>
+        atob(
+          (window as any).requests.find((r: any) => r.cmd === "transcribe").data
+            .audio,
+        ).length,
+    ),
+  ).toBeGreaterThan(6400);
 });

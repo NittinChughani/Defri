@@ -558,6 +558,15 @@ mod tests {
             .expect("test window");
         let gate = Gate::default();
         let id = gate.start();
+        let cursor = || {
+            let mut pt = POINT::default();
+            unsafe { GetCursorPos(&mut pt).unwrap() };
+            pt
+        };
+        let before = cursor();
+        control(WindowOp::Center, target.clone(), 100, &gate, id, true).unwrap();
+        assert_eq!(cursor(), before);
+        assert!(control(WindowOp::NextTab, target.clone(), 100, &gate, id, true).is_err());
         let mut wrong = target.clone();
         wrong.pid = 0;
         assert!(execute_window(WindowOp::Minimize, wrong, 0, &gate, id).is_err());

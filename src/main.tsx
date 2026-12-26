@@ -432,7 +432,7 @@ function App() {
     }
     next(now);
   }
-  async function submit(value: string, expected?: number) {
+  async function submit(value: string, expected?: number, recovered = false) {
     if (!value.trim() || (expected !== undefined && seq.current !== expected))
       return;
     if (!native) {
@@ -486,6 +486,7 @@ function App() {
       if (
         (action.kind === "window" || action.kind === "switch") &&
         action.instant &&
+        !recovered &&
         prefs.instant
       ) {
         const detail = await invoke<string>("approve", {
@@ -565,6 +566,7 @@ function App() {
     say("Listening");
     let pending = Promise.resolve();
     const streaming = prefs.language === "en";
+    let streamFailed = false;
     try {
       const token = await invoke<number>("begin", {
         window: prefs.window && !prefs.guide,
@@ -582,7 +584,7 @@ function App() {
           ? (audio) => {
               pending = pending
                 .then(async () => {
-                  if (now !== seq.current) return;
+                  if (now !== seq.current || streamFailed) return;
                   const caption = await invoke<string>("stream_audio", {
                     id: token,
                     audio,
@@ -591,7 +593,9 @@ function App() {
                   if (now === seq.current && caption) write(caption);
                 })
                 .catch((e) => {
-                  if (now === seq.current) error(e);
+                  if (now !== seq.current) return;
+                  if (packs[0]) streamFailed = true;
+                  else error(e);
                 });
             }
           : undefined,
@@ -606,17 +610,30 @@ function App() {
           try {
             await pending;
             if (now !== seq.current) return;
-            const phrase = streaming
-              ? await invoke<string>("stream_audio", {
+            let phrase = "";
+            if (streaming && !streamFailed) {
+              try {
+                phrase = await invoke<string>("stream_audio", {
                   id: token,
                   audio: "",
                   end: true,
-                })
-              : await invoke<string>("transcribe", {
-                  id: token,
-                  audio,
-                  language: prefs.language,
                 });
+              } catch (e) {
+                // A silent turn is not a signal to guess with another model.
+                if (!packs[0] || String(e).includes("didn’t catch")) throw e;
+                streamFailed = true;
+              }
+            }
+            if (!streaming || streamFailed) {
+              if (now !== seq.current) return;
+              say("Recognizing speech");
+              view("waiting");
+              phrase = await invoke<string>("transcribe", {
+                id: token,
+                audio: audio(),
+                language: prefs.language,
+              });
+            }
             if (now !== seq.current) return;
             if (
               /^(cancel|stop|never mind|nevermind)[.!]?$/i.test(phrase.trim())
@@ -624,7 +641,7 @@ function App() {
               cancel();
               return;
             }
-            await submit(phrase, now);
+            await submit(phrase, now, streamFailed);
           } catch (e) {
             if (now === seq.current) error(e);
           }

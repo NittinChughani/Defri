@@ -48,7 +48,7 @@ For “click View then click Zoom”, approve the first click. Defri reads the c
 
 ## Speech and downloads
 
-English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 320 ms or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
+English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 320 ms or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Recovered actions require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
 
 | Included model | Approximate size | Use |
 | --- | ---: | --- |
@@ -62,7 +62,7 @@ The build fetches the three models over HTTPS and verifies pinned SHA-256 digest
 
 With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Select a half-window crop to restrict the image and OCR input. Cropped requests omit the separate control list. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
 
-- **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval.
+- **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval. When a description does not match a label in an attached window, Defri can use the model to suggest an available label for the requested click or highlight. Check the proposed label before approving.
 - **Watch for changes** samples a reduced copy of the selected client area twice per second for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.
 - **Type Hello** targets an empty Notepad editor. **Note Intro.txt: Hello** creates and verifies a new file in a chosen folder without opening a separate app. Existing files are preserved.
 

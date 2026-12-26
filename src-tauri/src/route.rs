@@ -449,6 +449,31 @@ impl Menu {
         }
         Self(actions)
     }
+    // If a direct label is absent, bind the user's description only to
+    // controls from this window and only to the requested interaction.
+    pub fn for_control(labels: &[String], action: &Action) -> Result<Option<Self>> {
+        let label = match action {
+            Action::Click { label } | Action::Focus { label } => label,
+            _ => return Err("Expected a named control.".into()),
+        };
+        match labels
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case(label))
+            .count()
+        {
+            1 => return Ok(None),
+            0 => (),
+            _ => return Err("Several controls match. Select a unique label.".into()),
+        }
+        let mut options = Self::new(labels);
+        options
+            .0
+            .retain(|a| std::mem::discriminant(a) == std::mem::discriminant(action));
+        if options.0.is_empty() {
+            return Err("No named controls available. Check the selected window.".into());
+        }
+        Ok(Some(options))
+    }
     pub fn constrain(&self, body: &mut Value) {
         let choices: Vec<_> = self
             .0
@@ -616,6 +641,21 @@ mod tests {
                 url: "https://example.org/".into()
             }]
         );
+    }
+    #[test]
+    fn descriptions_cannot_turn_highlights_into_clicks() {
+        let labels = ["Back".into(), "Next".into(), "Next".into(), "Home".into()];
+        let focus = |name: &str| Action::Focus { label: name.into() };
+        assert!(Menu::for_control(&labels, &focus("back"))
+            .unwrap()
+            .is_none());
+        assert!(Menu::for_control(&labels, &focus("next")).is_err());
+        let menu = Menu::for_control(&labels, &focus("the previous page"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(menu.0, [focus("Back"), focus("Home")]);
+        assert_eq!(menu.parse("1").unwrap(), [focus("Back")]);
+        assert!(menu.parse("1,2").is_err());
     }
     #[test]
     fn planner_cannot_invent_controls_or_open_apps() {

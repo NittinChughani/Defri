@@ -316,7 +316,7 @@ async fn plan(
     let background = request.background;
     let active = session.active.lock().unwrap().clone();
     let recent = session.recent.lock().unwrap().take();
-    let direct = if request.follow_up() && !guide {
+    let mut direct = if request.follow_up() && !guide {
         let previous = recent
             .filter(|r| {
                 r.when.elapsed().as_secs() < 20
@@ -334,6 +334,37 @@ async fn plan(
             json!({"kind":"answer","text":"Guide only is on. Say “turn off guide mode” or switch off Guide only in Access, then repeat the command."}),
         );
     }
+    let mut binding = None;
+    // Resolve a descriptive click or highlight before displaying the review.
+    // Cropped attachments never expose labels from outside the crop.
+    if let (Some([action @ (Action::Click { .. } | Action::Focus { .. })]), Some(t)) =
+        (direct.as_deref(), target.clone())
+    {
+        allow.check(action)?;
+        action.validate()?;
+        if !request.advisory()
+            && (!image || area == desktop::Area::Whole)
+            && pack_status(app.clone())?[1]
+        {
+            let handle = app.clone();
+            let (labels, _) = tauri::async_runtime::spawn_blocking(move || {
+                desktop::observe(
+                    &t,
+                    &handle.state::<Session>().gate,
+                    id,
+                    false,
+                    desktop::Area::Whole,
+                )
+            })
+            .await
+            .map_err(err)??;
+            session.gate.check(id)?;
+            binding = crate::route::Menu::for_control(&labels, action)?;
+            if binding.is_some() {
+                direct = None;
+            }
+        }
+    }
     let planning = !guide && !request.advisory() && direct.is_none();
     let steps = if let Some(steps) = direct.filter(|_| !guide) {
         steps
@@ -349,7 +380,9 @@ async fn plan(
         }
         // Content is read only from a window attached by the user. Prefer
         // accessibility and never send OCR text as a clickable control.
-        let (labels, pixels) = if let Some(t) = target.clone() {
+        let (labels, pixels) = if binding.is_some() {
+            (vec![], None)
+        } else if let Some(t) = target.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let gate = &handle.state::<Session>().gate;
@@ -366,7 +399,7 @@ async fn plan(
         } else {
             (vec![], None)
         };
-        let menu = planning.then(|| crate::route::Menu::new(&labels));
+        let menu = binding.or_else(|| planning.then(|| crate::route::Menu::new(&labels)));
         let prompt = if planning { request.words } else { prompt };
         let task = {
             let mut current = session.inference.lock().unwrap();
