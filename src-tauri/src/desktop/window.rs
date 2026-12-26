@@ -223,6 +223,8 @@ fn navigate(
             NextTab => &[VK_CONTROL, VK_TAB],
             PreviousTab => &[VK_CONTROL, VK_SHIFT, VK_TAB],
             NewTab => &[VK_CONTROL, VK_T],
+            AddressBar => &[VK_CONTROL, VK_L],
+            Find => &[VK_CONTROL, VK_F],
             Back => &[VK_MENU, VK_LEFT],
             Forward => &[VK_MENU, VK_RIGHT],
             ZoomIn => &[VK_CONTROL, VK_OEM_PLUS],

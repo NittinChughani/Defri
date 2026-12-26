@@ -91,6 +91,8 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
         return Err("Invalid speech options.".into());
     }
     let wav = wave(&STANDARD.decode(audio).map_err(err)?)?;
+    let budget = Duration::from_secs(7 + (wav.len() / 32000).min(15) as u64);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)).to_string();
     let mut child = command(&root.join("speech"), "whisper-cli.exe")
         .args([
             "-m",
@@ -99,7 +101,10 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
             "-np",
             "-ng",
             "-t",
-            "4",
+            &threads,
+            "-bs", "1",
+            "-bo", "1",
+            "-nf",
             "-l",
             &language,
             // A distinct output stem enables the stdout callback for pipe input.
@@ -114,14 +119,14 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
         .spawn()
         .map_err(|_| "Speech files unavailable. Repair the Defri installation.")?;
     let _job = contain(&child)?;
-    let output = timeout(Duration::from_secs(65), async move {
+    let output = timeout(budget, async move {
         let mut input = child.stdin.take().unwrap();
         input.write_all(&wav).await?;
         drop(input);
         child.wait_with_output().await
     })
     .await
-    .map_err(|_| "Speech recognition timed out.")?
+    .map_err(|_| "Speech took too long. Retry or edit the words below.")?
     .map_err(err)?;
     #[cfg(test)]
     eprintln!(

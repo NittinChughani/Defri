@@ -57,14 +57,13 @@ fn eligible(path: &Path, roots: &[PathBuf]) -> bool {
             .iter().any(|word| name.contains(word))
 }
 
-pub fn launch(name: &str, gate: &Gate, id: u64) -> Result<String> {
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?; }
-    let _apartment = Apartment;
-    let roots: Vec<_> = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProgramFiles]
-        .iter().filter_map(folder).filter_map(|p| p.canonicalize().ok()).collect();
+type Index = std::collections::BTreeMap<String, Vec<PathBuf>>;
+static INDEX: std::sync::Mutex<Option<(std::time::Instant, Index)>> = std::sync::Mutex::new(None);
+
+fn index(gate: &Gate, id: u64) -> Result<Index> {
     let mut dirs: Vec<_> = [FOLDERID_CommonPrograms, FOLDERID_Programs].iter()
         .filter_map(folder).map(|path| (path, 0)).collect();
-    let mut matched = BTreeSet::new();
+    let mut index = Index::new();
     let mut budget = 5000usize;
     while let Some((dir, depth)) = dirs.pop() {
         gate.check(id)?;
@@ -77,15 +76,44 @@ pub fn launch(name: &str, gate: &Gate, id: u64) -> Result<String> {
             if info.is_dir() && depth < 4 {
                 dirs.push((path, depth+1));
             } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-                && path.file_stem().and_then(|v| v.to_str()).is_some_and(|v| v.eq_ignore_ascii_case(name)) {
-                if let Some(exe) = shortcut(&path).filter(|p| eligible(p, &roots) && p.is_file()) {
-                    matched.insert(exe);
+            {
+                if let Some(name) = path.file_stem().and_then(|v| v.to_str()) {
+                    index.entry(name.to_lowercase()).or_default().push(path);
                 }
             }
         }
     }
+    Ok(index)
+}
+
+pub fn launch(name: &str, gate: &Gate, id: u64) -> Result<String> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?; }
+    let _apartment = Apartment;
+    let roots: Vec<_> = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProgramFiles]
+        .iter().filter_map(folder).filter_map(|p| p.canonicalize().ok()).collect();
+    // Cache display names only. Reopen and validate every shortcut at use.
+    let key = name.to_lowercase();
+    let paths = {
+        let mut cache = INDEX.lock().unwrap();
+        let cached = cache.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 60)
+            .and_then(|(_, entries)| entries.get(&key)).cloned();
+        if let Some(hit) = cached { hit } else {
+            let entries = index(gate, id)?;
+            let found = entries.get(&key).cloned().unwrap_or_default();
+            *cache = Some((std::time::Instant::now(), entries));
+            found
+        }
+    };
+    let mut matched = BTreeSet::new();
+    for path in paths {
+        gate.check(id)?;
+        if !path.symlink_metadata().is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0) { continue; }
+        if let Some(exe) = shortcut(&path).filter(|p| eligible(p, &roots) && p.is_file()) {
+            matched.insert(exe);
+        }
+    }
     if matched.len() > 1 { return Err(format!("Multiple installed apps match “{name}”.")); }
-    let exe = matched.pop_first().ok_or_else(|| format!("No supported Start menu app named “{name}” was found."))?;
+    let exe = matched.pop_first().ok_or_else(|| format!("I couldn’t find “{name}”. Try its exact app name or a website."))?;
     gate.check(id)?;
     Command::new(exe).spawn().map_err(|e| e.to_string())?;
     Ok(format!("Started {name}"))

@@ -115,36 +115,52 @@ fn controls(
     gate: &Gate,
     id: u64,
 ) -> Result<Vec<(String, IUIAutomationElement)>> {
+    scan(ui, h, gate, id, false)
+}
+
+fn scan(ui: &IUIAutomation, h: HWND, gate: &Gate, id: u64, fields: bool)
+    -> Result<Vec<(String, IUIAutomationElement)>> {
     unsafe {
         let walker = ui.ControlViewWalker().map_err(|e| e.to_string())?;
-        let root = ui.ElementFromHandle(h).map_err(|e| e.to_string())?;
+        // One provider roundtrip per element, with live revalidation before use.
+        let cache = ui.CreateCacheRequest().map_err(|e| e.to_string())?;
+        for property in [UIA_IsPasswordPropertyId, UIA_IsOffscreenPropertyId,
+                         UIA_ControlTypePropertyId, UIA_NamePropertyId] {
+            cache.AddProperty(property).map_err(|e| e.to_string())?;
+        }
+        let root = ui.ElementFromHandleBuildCache(h, &cache).map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
         let mut found = Vec::new();
         let mut stack = vec![(root, 0)];
         for _ in 0..320 {
             gate.check(id)?;
+            if started.elapsed() > Duration::from_millis(1800) {
+                return Err("This window is slow to respond. Try a direct command.".into());
+            }
             let Some((node, depth)) = stack.pop() else {
                 break;
             };
             if depth > 0 {
-                if let Ok(next) = walker.GetNextSiblingElement(&node) {
+                if let Ok(next) = walker.GetNextSiblingElementBuildCache(&node, &cache) {
                     stack.push((next, depth))
                 }
             }
-            if !matches!(node.CurrentIsPassword(), Ok(BOOL(0))) {
+            if !matches!(node.CachedIsPassword(), Ok(BOOL(0))) {
                 continue;
             }
             if depth < 20 {
-                if let Ok(child) = walker.GetFirstChildElement(&node) {
+                if let Ok(child) = walker.GetFirstChildElementBuildCache(&node, &cache) {
                     stack.push((child, depth + 1))
                 }
             }
-            if depth == 0 || !matches!(node.CurrentIsOffscreen(), Ok(BOOL(0))) {
+            if depth == 0 || !matches!(node.CachedIsOffscreen(), Ok(BOOL(0))) {
                 continue;
             }
-            let Ok(kind) = node.CurrentControlType() else {
+            let Ok(kind) = node.CachedControlType() else {
                 continue;
             };
-            if ![
+            if fields && kind != UIA_EditControlTypeId { continue; }
+            if !fields && ![
                 UIA_ButtonControlTypeId,
                 UIA_HyperlinkControlTypeId,
                 UIA_MenuItemControlTypeId,
@@ -155,7 +171,7 @@ fn controls(
             {
                 continue;
             }
-            if let Ok(name) = node.CurrentName() {
+            if let Ok(name) = node.CachedName() {
                 let label = name.to_string();
                 if !label.is_empty() && label.len() <= 180 {
                     found.push((label, node))
@@ -165,6 +181,80 @@ fn controls(
         Ok(found)
     }
 }
+fn search_label(label: &str) -> bool {
+    matches!(label.trim().to_ascii_lowercase().as_str(),
+        "search" | "search bar" | "search box" | "search youtube" | "search github"
+        | "search google" | "search query" | "search this site" | "تلاش")
+}
+
+fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64) -> Result<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    if !matches!(t.app.as_str(), "Brave" | "Chrome" | "Edge" | "Firefox") {
+        return Err("Use a supported browser with a visible search field.".into());
+    }
+    let h = t.checked()?;
+    let (_apt, ui) = automation()?;
+    unsafe {
+        let _ = SetForegroundWindow(h);
+        std::thread::sleep(Duration::from_millis(48));
+        let mut edits = scan(&ui, h, gate, id, true)?.into_iter()
+            .filter(|(label,_)| search_label(label));
+        let (name, node) = edits.next().ok_or("No visible search field. Say “search for” and your query instead.")?;
+        if edits.next().is_some() { return Err("More than one search field is visible.".into()); }
+        let bounds = node.CurrentBoundingRectangle().map_err(|e| e.to_string())?;
+        let point = POINT { x: (bounds.left + bounds.right)/2, y: (bounds.top + bounds.bottom)/2 };
+        let verify = |focused: bool| -> Result<()> {
+            gate.check(id)?;
+            if GetForegroundWindow() != t.checked()? || bounds.right <= bounds.left || bounds.bottom <= bounds.top
+                || GetAncestor(WindowFromPoint(point), GA_ROOT) != h
+                || !node.CurrentBoundingRectangle().is_ok_and(|r| r == bounds)
+                || !node.CurrentName().is_ok_and(|n| n.to_string() == name)
+                || !node.CurrentControlType().is_ok_and(|kind| kind == UIA_EditControlTypeId)
+                || !matches!(node.CurrentIsPassword(), Ok(BOOL(0)))
+                || !matches!(node.CurrentIsOffscreen(), Ok(BOOL(0)))
+                || !node.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                || (focused && !node.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())) {
+                return Err("The search field is covered or focus changed.".into());
+            }
+            gate.check(id)
+        };
+        verify(false)?;
+        if matches!(action, Action::SearchField { submit: false }) {
+            if speed > 0 { window::glide(h, point, speed, gate, id)?; }
+            verify(false)?;
+            node.SetFocus().map_err(|e| e.to_string())?;
+            verify(true)?;
+            return Ok("Focused the search field".into());
+        }
+        verify(true)?;
+        let value = node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .map_err(|_| "This search field doesn’t support verified input.")?;
+        let current = value.CurrentValue().map_err(|e| e.to_string())?.to_string();
+        match action {
+            Action::Type { text } if current.is_empty() && text.len() <= 500 && !text.chars().any(char::is_control) => {
+                verify(true)?;
+                value.SetValue(&HSTRING::from(text.as_str())).map_err(|e| e.to_string())?;
+                if value.CurrentValue().is_ok_and(|v| v.to_string() == *text) {
+                    Ok("Filled search field without submitting".into())
+                } else { Err("Text could not be verified. Check the field.".into()) }
+            }
+            Action::SearchField { submit: true } if !current.trim().is_empty() => {
+                let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: VK_RETURN, dwFlags: flags, ..Default::default() }
+                }};
+                let keys = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+                verify(true)?;
+                if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_ESCAPE].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0)
+                    || GetForegroundWindow() != h || SendInput(&keys, std::mem::size_of::<INPUT>() as i32) != 2 {
+                    return Err("Search interrupted.".into());
+                }
+                Ok("Sent Enter to the search field".into())
+            }
+            _ => Err("Type into an empty search field first. Use one short line.".into()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Area {
@@ -341,7 +431,11 @@ fn open(uri: &str) -> Result<String> {
 fn start_program(app: &str, url: Option<&str>, gate: &Gate, id: u64) -> Result<String> {
     use windows::Win32::UI::Shell::*;
     let relative = match app {
-        "Browser" => return open(url.ok_or("Missing website.")?),
+        "Browser" => {
+            let url = url.ok_or("Missing website.")?;
+            open(url)?;
+            return Ok(format!("Sent {} to your browser", url[8..].split('/').next().unwrap_or("site")));
+        }
         "Brave" => "BraveSoftware/Brave-Browser/Application/brave.exe",
         "VS Code" => "Microsoft VS Code/Code.exe",
         "Word" => "Microsoft Office/root/Office16/WINWORD.EXE",
@@ -388,6 +482,10 @@ fn start_program(app: &str, url: Option<&str>, gate: &Gate, id: u64) -> Result<S
 }
 fn launch(app: &str, gate: &Gate, id: u64) -> Result<String> {
     gate.check(id)?;
+    if let Some(uri) = crate::places::address(app) {
+        open(uri).map_err(|_| format!("Windows couldn’t open {app}. Check that it’s available."))?;
+        return Ok(format!("Asked Windows to open {app}"));
+    }
     let name = match app {
         "Settings" => return open("ms-settings:"),
         "File Explorer" => return open("shell:MyComputerFolder"),
@@ -495,6 +593,9 @@ pub fn execute(
         }
         other => {
             let t = target.ok_or("Choose a window.")?;
+            if matches!(other, Action::SearchField { .. } | Action::Type { .. }) && t.app != "Notepad" {
+                return search_control(&t, &other, speed, gate, id);
+            }
             let h = t.checked()?;
             let (_apt, ui) = automation()?;
             let items = if matches!(other, Action::Type { .. }) {
@@ -681,6 +782,13 @@ fn normalized(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_labels_exclude_passwords_and_address_bars() {
+        assert!(search_label("Search YouTube"));
+        for label in ["Password", "Address and search bar", "Search and send", "Search password", ""] {
+            assert!(!search_label(label));
+        }
+    }
     #[test]
     fn captures_only_a_test_window() {
         use windows::core::w;

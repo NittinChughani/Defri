@@ -181,7 +181,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -189,7 +191,7 @@ struct Request {
     id: u64,
     audio: String,
     end: bool,
-    reset: bool,
+
 }
 #[derive(Serialize, Deserialize)]
 struct Reply {
@@ -243,10 +245,6 @@ pub fn worker() {
         }
         let result = (|| -> Result<String> {
             let r: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            if r.reset {
-                decoder.reset();
-                return Ok(String::new());
-            }
             let bytes = STANDARD.decode(r.audio).map_err(|e| e.to_string())?;
             decoder.push(r.id, &bytes, r.end)
         })();
@@ -258,8 +256,8 @@ pub fn worker() {
 pub struct Worker {
     pub uncertain: bool,
     child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    input: SyncSender<Request>,
+    output: Receiver<Reply>,
 }
 impl Worker {
     pub fn start(root: &Path) -> Result<Self> {
@@ -272,53 +270,58 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Could not start English speech: {e}"))?;
-        let input = child.stdin.take().ok_or("Speech input unavailable.")?;
-        let output = BufReader::new(child.stdout.take().ok_or("Speech output unavailable.")?);
-        let mut worker = Self {
-            uncertain:false,
-            child,
-            input,
-            output,
-        };
-        worker.receive()?;
+        let mut stdin = child.stdin.take().ok_or("Speech input unavailable.")?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("Speech output unavailable.")?);
+        let (input, requests) = sync_channel::<Request>(1);
+        let (replies, output) = sync_channel::<Reply>(1);
+        let mut worker = Self { uncertain: false, child, input, output };
+        // Both pipe ends can block. Only this thread touches them. Dropping
+        // Worker kills the process and closes both handles even on a hung write.
+        std::thread::Builder::new().name("defri-speech-io".into()).spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if !matches!(stdout.read_line(&mut line), Ok(n) if n > 0 && n <= 65536) { break; }
+                let Ok(reply) = serde_json::from_str::<Reply>(&line) else { break };
+                if replies.send(reply).is_err() { break; }
+                let Ok(request) = requests.recv() else { break };
+                if serde_json::to_writer(&mut stdin, &request).is_err()
+                    || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err() { break; }
+            }
+        }).map_err(|e| e.to_string())?;
+        worker.receive(Duration::from_secs(8), || Ok(()))?;
         Ok(worker)
     }
-    fn receive(&mut self) -> Result<String> {
-        let mut line = String::new();
-        self.output
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        let reply: Reply = serde_json::from_str(&line)
-            .map_err(|_| "English speech engine stopped. Retry or repair Defri.")?;
+    fn receive(&mut self, budget: Duration, check: impl Fn() -> Result<()>) -> Result<String> {
+        let reply = wait_for_reply(&self.output, budget, check)?;
         self.uncertain = reply.uncertain;
         match reply.error {
             Some(e) => Err(e),
             None => Ok(reply.text),
         }
     }
-    fn send(&mut self, r: Request) -> Result<String> {
-        serde_json::to_writer(&mut self.input, &r).map_err(|e| e.to_string())?;
-        self.input
-            .write_all(b"\n")
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())?;
-        self.receive()
+    pub fn push_checked(&mut self, id: u64, audio: String, end: bool, check: impl Fn() -> Result<()>) -> Result<String> {
+        check()?;
+        self.input.try_send(Request { id, audio, end })
+            .map_err(|_| "English speech engine stopped. Try again.")?;
+        self.receive(Duration::from_secs(2), check)
     }
     pub fn push(&mut self, id: u64, audio: String, end: bool) -> Result<String> {
-        self.send(Request {
-            id,
-            audio,
-            end,
-            reset: false,
-        })
+        self.push_checked(id, audio, end, || Ok(()))
     }
-    pub fn reset(&mut self) {
-        let _ = self.send(Request {
-            id: 0,
-            audio: String::new(),
-            end: false,
-            reset: true,
-        });
+}
+
+fn wait_for_reply(rx: &Receiver<Reply>, budget: Duration, check: impl Fn() -> Result<()>) -> Result<Reply> {
+    let started = Instant::now();
+    loop {
+        check()?;
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() { return Err("Speech stalled. The engine will restart on the next request.".into()); }
+        match rx.recv_timeout(left.min(Duration::from_millis(40))) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("English speech engine stopped. Try again.".into()),
+        }
     }
 }
 impl Drop for Worker {
@@ -362,6 +365,14 @@ pub fn check_installed(root: &Path, wav: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::core::{quick, Action};
+    #[test]
+    fn stalled_or_cancelled_worker_is_bounded() {
+        let (tx, rx) = sync_channel(1);
+        assert!(wait_for_reply(&rx, Duration::from_millis(10), || Ok(())).err().unwrap().contains("stalled"));
+        assert_eq!(wait_for_reply(&rx, Duration::from_secs(2), || Err("cancelled".into())).err().unwrap(), "cancelled");
+        drop(tx);
+        assert!(wait_for_reply(&rx, Duration::from_secs(2), || Ok(())).err().unwrap().contains("stopped"));
+    }
     #[test]
     fn streamed_speech_routes_without_a_planner() {
         let Some(wav) = std::env::var_os("DEFRI_TEST_WAV") else {

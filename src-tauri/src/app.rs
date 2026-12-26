@@ -67,11 +67,7 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     } else {
         None
     };
-    if let Ok(mut lock) = state.decoder.try_lock() {
-        if let Some(d) = lock.as_mut() {
-            d.reset();
-        }
-    }
+    // Decoder resets on the next turn ID. Never block the UI on a pipe.
     if let Some(inference) = task.take() {
         inference.abort();
     }
@@ -80,9 +76,9 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
 }
 #[tauri::command]
 async fn position(win: tauri::WebviewWindow, mode: String) -> Result<()> {
-    let monitor = win
-        .current_monitor()
-        .map_err(err)?
+    let cursor = if mode == "listen" { win.cursor_position().ok() } else { None };
+    let monitor = cursor.and_then(|p| win.monitor_from_point(p.x, p.y).ok().flatten())
+        .or(win.current_monitor().map_err(err)?)
         .or(win.primary_monitor().map_err(err)?)
         .ok_or("No display")?;
     let area = monitor.work_area();
@@ -151,7 +147,10 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
             state.gate.check(token)?;
         }
         if lock.is_none() {
-            *lock = Some(Worker::start(&root(&app)?)?);
+            let start = std::time::Instant::now();
+            let worker = Worker::start(&root(&app)?);
+            state.timings.lock().unwrap().record("startup", start.elapsed(), worker.is_ok());
+            *lock = Some(worker?);
         }
         let Some(token) = id else {
             return Ok(Value::Null);
@@ -160,7 +159,7 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
 
         let engine = lock.as_mut().unwrap();
         let start = std::time::Instant::now();
-        let result = engine.push(token, audio, end).map(|text| {
+        let result = engine.push_checked(token, audio, end, || state.gate.check(token)).map(|text| {
             if end {
                 let retry = crate::route::Request::new(&text).needs_second_pass(engine.uncertain);
                 json!({"text":text,"retry":retry})
@@ -175,7 +174,7 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
                 .unwrap()
                 .record("speech", start.elapsed(), result.is_ok());
         }
-        if state.gate.check(token).is_err() || result.is_err() {
+        if result.as_ref().is_err_and(|e| !e.contains("didn’t catch")) {
             lock.take();
         }
         state.gate.check(token)?;
@@ -224,11 +223,13 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
         *current = Some(task.inner().abort_handle());
         task
     };
-    let result = task.await.map_err(err)?;
+    let started = std::time::Instant::now();
+    let result = task.await.map_err(err)?.and_then(|text| match first {
+        Some(original) => crate::route::reconcile(&original, &text),
+        None => Ok(text),
+    });
     state.gate.check(id)?;
-    if let Some(original) = first {
-        return crate::route::reconcile(&original,&result?);
-    }
+    state.timings.lock().unwrap().record("verification", started.elapsed(), result.is_ok());
     result
 }
 #[tauri::command]
@@ -486,7 +487,7 @@ async fn plan(
     }
     let action = steps[0].clone();
     let mut response = serde_json::to_value(&action).map_err(err)?;
-    if !planning && crate::route::routine(&action) {
+    if !planning && steps.len() == 1 && crate::route::routine(&action) {
         response["instant"] = json!(true);
     }
     if let Action::Switch { app: requested } = &action {
@@ -516,7 +517,7 @@ async fn plan(
     }
     if matches!(
         action,
-        Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. }
+        Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. } | Action::SearchField {..}
     ) {
         if target.is_none() && allow.window && !background && !planning {
             target = active
@@ -526,6 +527,9 @@ async fn plan(
             .as_ref()
             .ok_or("Attach a supported app window first.")?;
         response["name"] = json!(t.title);
+    }
+    if let Action::SearchField {submit} = &action {
+        response["text"] = json!(if *submit { "Press Enter in the focused search field" } else { "Focus the search field" });
     }
     if matches!(action, Action::Click { .. }) && steps.len() > 1 {
         response["text"] = json!(format!(
@@ -603,7 +607,7 @@ async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>) -> Re
         let mut results = Vec::new();
         for (i, action) in steps.iter().enumerate().skip(index) {
             session.gate.check(id)?;
-            if i > index {
+            if i > index && !crate::route::independent(action) {
                 let t = target.as_ref().ok_or("Missing window.")?;
                 if let Action::Click { label } = action {
                     desktop::wait_control(t, label, &session.gate, id)
