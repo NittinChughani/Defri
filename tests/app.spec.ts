@@ -119,6 +119,7 @@ test("attached snapshots expire and guide mode cannot execute", async ({
   await keyboard(page);
   await button(page, "Attach window").click();
   await page.getByRole("switch", { name: "Include a snapshot" }).click();
+  await page.getByLabel("Image area").selectOption("left");
   await page.getByText("Document", { exact: true }).click();
   await button(page, "Keyboard").click();
   await button(page, "Guide").click();
@@ -129,7 +130,12 @@ test("attached snapshots expire and guide mode cannot execute", async ({
     await page.evaluate(
       () => (window as any).requests.find((r: any) => r.cmd === "plan").data,
     ),
-  ).toMatchObject({ guide: true, image: true, target: { id: 2 } });
+  ).toMatchObject({
+    guide: true,
+    image: true,
+    area: "left",
+    target: { id: 2 },
+  });
   await button(page, "Done").click();
   await expect(button(page, "Attach window")).toBeVisible();
   expect(await count(page, "approve")).toBe(0);
@@ -178,5 +184,48 @@ test("manual permissions persist and limit new requests", async ({ page }) => {
   await page.getByLabel("Task", { exact: true }).fill("Open Calculator");
   await button(page, "Submit task").click();
   await expect(page.getByRole("alert")).toContainText("Disabled");
+  expect(await count(page, "approve")).toBe(0);
+});
+test("hands-free releases the microphone, speaks, rearms and stops on Escape", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Assistant menu").click();
+  await button(page, "Guide only").click();
+  await button(page, "Hands-free").click();
+  await expect
+    .poll(() => count(page, "transcribe"), { timeout: 11000 })
+    .toBeGreaterThan(0);
+  await expect(
+    page.getByText("Open Calculator.", { exact: true }),
+  ).toBeVisible();
+  await button(page, "Finish speaking").click();
+  await expect.poll(() => count(page, "speech")).toBe(1);
+  await expect(page.getByText("Listening", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(button(page, "Keyboard")).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).streams.every((s: MediaStream) => !s.active),
+      ),
+    )
+    .toBe(true);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("detaching during review invalidates the proposal", async ({ page }) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await button(page, "Attach window").click();
+  await page.getByText("Document", { exact: true }).click();
+  await button(page, "Keyboard").click();
+  await page.getByLabel("Task", { exact: true }).fill("Click Back");
+  await button(page, "Submit task").click();
+  await expect(button(page, "Approve once")).toBeVisible();
+  await page.locator(".connected").click();
+  await expect(button(page, "Approve once")).toHaveCount(0);
   expect(await count(page, "approve")).toBe(0);
 });

@@ -2,6 +2,7 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--force-renderer-accessibility"
 $setup = Get-ChildItem "$PSScriptRoot/../src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
 $install = Join-Path $env:RUNNER_TEMP "DefriInstalled"
@@ -50,12 +51,25 @@ function Find-DefriElement([string]$label, [switch]$Button) {
 }
 function Invoke-DefriButton([string]$label) {
     $element = Find-DefriElement $label -Button
+    $element.SetFocus()
+    Start-Sleep -Milliseconds 350
     $invoke = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $invoke.Invoke()
     Write-Output "Invoked $label"
-    Start-Sleep -Milliseconds 550
+    Start-Sleep -Milliseconds 1100
+    # Only exercise navigation controls. If the WebView consumed the first
+    # activation to acquire focus, retry via its focused keyboard control.
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($focused -and $focused.Current.Name -eq $label -and
+        [System.Windows.Automation.Automation]::Compare($element,$focused)) {
+        Write-Output "Activating the still-focused $label with Enter"
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Start-Sleep -Milliseconds 800
+    }
 }
 try {
+    $null = Find-DefriElement "Settings" -Button
+    Start-Sleep -Seconds 2
     Invoke-DefriButton "Settings"
     Invoke-DefriButton "Done"
     Invoke-DefriButton "Continue with keyboard only"

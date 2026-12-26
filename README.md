@@ -26,7 +26,7 @@ Speech input supports English, Urdu and automatic detection. Accuracy varies wit
 
 ## Window guidance
 
-With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
+With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Select a half-window crop to restrict the image and OCR input. Cropped requests omit the separate control list. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
 
 - **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval.
 - **Watch for changes** samples a reduced copy of the selected client area every two seconds for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.

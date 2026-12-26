@@ -109,8 +109,8 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String) ->
     result
 }
 #[tauri::command]
-async fn sample(target: Target) -> Result<String> {
-    tauri::async_runtime::spawn_blocking(move || desktop::signature(&target))
+async fn sample(target: Target, area: desktop::Area) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || desktop::signature(&target, area))
         .await
         .map_err(err)?
 }
@@ -188,6 +188,7 @@ async fn plan(
     allow: Permissions,
     target: Option<Target>,
     image: bool,
+    area: desktop::Area,
     guide: bool,
 ) -> Result<Action> {
     let session = app.state::<Session>();
@@ -198,13 +199,18 @@ async fn plan(
     if prompt.trim().is_empty() || prompt.len() > 6000 {
         return Err("Use a shorter instruction.".into());
     }
-    let action = if let Some(a) = quick(&prompt).filter(|_| !guide) {
+    let action = if let Some(a) = quick(&prompt).filter(|action| {
+        !guide
+            && (target.is_some()
+                || !matches!(action, Action::Focus { .. })
+                || prompt.to_ascii_lowercase().starts_with("highlight "))
+    }) {
         a
     } else {
         let (labels, pixels) = if let Some(t) = target.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                desktop::observe(&t, &handle.state::<Session>().gate, id, image)
+                desktop::observe(&t, &handle.state::<Session>().gate, id, image, area)
             })
             .await
             .map_err(|e| e.to_string())??

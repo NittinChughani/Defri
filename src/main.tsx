@@ -180,6 +180,8 @@ function App() {
   const [image, snapshot] = useState(false),
     [watch, observe] = useState(false),
     [changes, changed] = useState(0);
+  const selected = useRef<{ window: Target; expires: number } | null>(null);
+  const [area, crop] = useState("whole");
   const [picture, include] = useState(false),
     [track, follow] = useState(false);
   const seq = useRef(0),
@@ -209,6 +211,7 @@ function App() {
     looping.current = false;
   }
   function off() {
+    selected.current = null;
     attach(undefined);
     snapshot(false);
     observe(false);
@@ -317,20 +320,20 @@ function App() {
     let live = true,
       last = "",
       pending = false;
-    const until = Date.now() + 90000;
+    const until = selected.current?.expires ?? 0;
     async function sample() {
       if (pending || !live) return;
       if (Date.now() >= until) {
-        off();
+        cancel();
         return;
       }
       pending = true;
       try {
-        const mark = await invoke<string>("sample", { target });
+        const mark = await invoke<string>("sample", { target, area });
         if (live && last && last !== mark) changed((n) => n + 1);
         last = mark;
       } catch {
-        if (live) off();
+        if (live) cancel();
       } finally {
         pending = false;
       }
@@ -341,7 +344,7 @@ function App() {
       live = false;
       clearInterval(timer);
     };
-  }, [watch, target]);
+  }, [watch, target, area]);
   function next(now: number) {
     if (looping.current && now === seq.current)
       window.setTimeout(() => {
@@ -366,7 +369,7 @@ function App() {
       try {
         await invoke("speech", {
           id: id.current,
-          text: answer ? detail : "Done. " + title,
+          text: answer ? detail : title + " request finished.",
           rate: prefs.rate,
         });
       } catch {
@@ -394,13 +397,19 @@ function App() {
       const token = await invoke<number>("begin");
       if (now !== seq.current) return;
       id.current = token;
+      // A hands-free callback can outlive the original attachment.
+      if (selected.current && Date.now() >= selected.current.expires) {
+        cancel();
+        return;
+      }
       const action = await invoke<Plan>("plan", {
         id: token,
         prompt: value.trim(),
         guide: prefs.guide,
         allow: { ...prefs.allow, inspect: prefs.window },
-        target: target ?? null,
-        image,
+        target: selected.current?.window ?? null,
+        area,
+        image: !!selected.current && image,
       });
       if (now !== seq.current) return;
       if (action.kind === "answer") {
@@ -544,6 +553,7 @@ function App() {
     off();
     include(false);
     follow(false);
+    crop("whole");
     view("window");
     list([]);
     find(true);
@@ -959,7 +969,13 @@ function App() {
       </div>
       {alert}
       {target && (
-        <button className="link connected" onClick={off}>
+        <button
+          className="link connected"
+          onClick={() => {
+            if (screen === "review" || loop) cancel();
+            else off();
+          }}
+        >
           {watch ? <Eye /> : <Monitor />}
           <span>
             {target.title} ·{" "}
@@ -1117,10 +1133,29 @@ function App() {
                   value={picture}
                   onChange={(v) => {
                     include(v);
-                    if (!v) follow(false);
+                    if (!v) {
+                      follow(false);
+                      crop("whole");
+                    }
                   }}
                 />,
               )}
+              {picture &&
+                row(
+                  "Image area",
+                  "Crop the image and OCR input.",
+                  <select
+                    aria-label="Image area"
+                    value={area}
+                    onChange={(e) => crop(e.target.value)}
+                  >
+                    <option value="whole">Full window</option>
+                    <option value="top">Top half</option>
+                    <option value="bottom">Bottom half</option>
+                    <option value="left">Left half</option>
+                    <option value="right">Right half</option>
+                  </select>,
+                )}
               {row(
                 "Watch for changes",
                 "Sample this window every 2 seconds for 90 seconds.",
@@ -1140,6 +1175,10 @@ function App() {
                   className="item"
                   key={t.id}
                   onClick={() => {
+                    selected.current = {
+                      window: t,
+                      expires: track ? Date.now() + 90000 : Infinity,
+                    };
                     attach(t);
                     snapshot(picture);
                     observe(track);
@@ -1235,7 +1274,16 @@ function App() {
                   Mute
                 </button>
               )}
-              <button className="primary" onClick={cancel}>
+              <button
+                className="primary"
+                onClick={() => {
+                  if (watch) {
+                    invalidate();
+                    stopLoop();
+                    view("idle");
+                  } else cancel();
+                }}
+              >
                 Done
               </button>
             </div>
