@@ -5,4 +5,7 @@ try {
     $format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
     $voice.SetOutputToWaveFile($env:DEFRI_TEST_WAV, $format)
     $voice.Speak("Please open the calculator.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "window.wav"), $format)
+    $voice.Speak("Minimize the window.")
 } finally { $voice.Dispose() }

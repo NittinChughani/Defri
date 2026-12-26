@@ -8,7 +8,15 @@ $setup = Get-ChildItem "$PSScriptRoot/../src-tauri/target/release/bundle/nsis/*.
 $install = Join-Path $env:RUNNER_TEMP "DefriInstalled"
 $installer = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$install" -Wait -PassThru
 if ($installer.ExitCode -ne 0) { throw "Installation failed" }
-foreach ($file in @("speech/multi.bin","speech/whisper-cli.exe","vision/model.gguf","vision/llama-server.exe","vision/projector.gguf")) {
+Write-Output "Installer size $($setup.Length) bytes"
+$installedSize = (Get-ChildItem $install -File -Recurse | Measure-Object -Property Length -Sum).Sum
+Write-Output "Installed files $installedSize bytes"
+Get-Content (Join-Path $env:RUNNER_TEMP "voice.timings.txt")
+if ($setup.Length -gt 110MB) { throw "Compact installer exceeded 110 MiB" }
+foreach ($model in @("speech/multi.bin","vision/model.gguf","vision/projector.gguf")) {
+    if (Test-Path "$install/runtime/$model") { throw "Optional model bundled" }
+}
+foreach ($file in @("english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/whisper-cli.exe","vision/llama-server.exe")) {
     $copy = Get-FileHash "$install/runtime/$file"
     $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
     if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }

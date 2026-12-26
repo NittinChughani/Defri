@@ -25,7 +25,8 @@ function encode(samples: Int16Array, n: number) {
 export type Recorder = { stop: () => void; cancel: () => void };
 type Events = {
   meter: (peak: number) => void;
-  partial: (audio: string) => void;
+  chunk?: (audio: string) => void;
+  hold: boolean;
   done: (audio: string) => void;
   error: (message: string) => void;
 };
@@ -37,7 +38,7 @@ export function record(events: Events): Recorder {
   let size = 0,
     voice = 0,
     quiet = 0,
-    next = 48000,
+    sent = 0,
     noise = 0.002;
   const pcm = new Int16Array(16000 * 28);
   const timeout = window.setTimeout(() => finish(), 31000);
@@ -56,7 +57,13 @@ export function record(events: Events): Recorder {
     dispose();
     if (voice < 3)
       events.error("I didn’t catch that. Check the microphone and try again.");
-    else events.done(encode(pcm, size));
+    else {
+      if (events.chunk && size > sent) {
+        const tail = pcm.slice(sent, size);
+        events.chunk(encode(tail, tail.length));
+      }
+      events.done(events.chunk ? "" : encode(pcm, size));
+    }
   }
   async function start() {
     try {
@@ -96,13 +103,18 @@ export function record(events: Events): Recorder {
         }
         pcm.set(data, size);
         size += data.length;
-        if ((quiet > 16 && voice >= 3) || (voice < 3 && size >= 160000)) {
+        if (
+          (!events.hold && quiet >= (events.chunk ? 5 : 11) && voice >= 3) ||
+          (voice < 3 && size >= 160000)
+        ) {
           finish();
           return;
         }
-        if (voice >= 3 && size >= next) {
-          next += 64000;
-          events.partial(encode(pcm, size));
+        // Transfer each sample once, in 128 ms blocks. No accumulating WAV.
+        if (events.chunk && size - sent >= 2048) {
+          const block = pcm.slice(sent, size);
+          sent = size;
+          events.chunk(encode(block, block.length));
         }
       };
       ctx.createMediaStreamSource(stream).connect(node);

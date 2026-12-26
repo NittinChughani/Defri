@@ -1,4 +1,5 @@
-// Only explicitly chosen top-level windows may be read or controlled.
+pub mod window;
+// Only explicitly attached windows can provide content and UI Automation controls.
 use crate::core::{save_new, Action, Gate, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -309,7 +310,7 @@ fn capture(h: HWND, area: Area) -> Result<Vec<u8>> {
         .map_err(|e| e.to_string())?;
     Ok(data)
 }
-fn system(name: &str) -> Result<Command> {
+pub fn system(name: &str) -> Result<Command> {
     let mut buf = [0u16; 512];
     let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
     if n == 0 || n >= buf.len() {
@@ -339,6 +340,7 @@ pub fn execute(
     action: Action,
     target: Option<Target>,
     dir: Option<PathBuf>,
+    speed: u32,
     gate: &Gate,
     id: u64,
 ) -> Result<String> {
@@ -346,6 +348,27 @@ pub fn execute(
     action.validate()?;
     match action {
         Action::Answer { text } => Ok(text),
+        Action::Switch { app } => {
+            let t = target.ok_or("No target window.")?;
+            let h = HWND(t.id as _);
+            if t.app != app || identify(h).as_ref() != Some(&t) {
+                return Err("The target changed.".into());
+            }
+            if unsafe { IsIconic(h) }.as_bool() {
+                window::execute_window(crate::core::WindowOp::Restore, t.clone(), 0, gate, id)?;
+            }
+            gate.check(id)?;
+            unsafe {
+                let _ = SetForegroundWindow(t.checked()?);
+                if GetForegroundWindow() != h {
+                    return Err("Windows blocked the switch.".into());
+                }
+            }
+            Ok(format!("Switched to {app}"))
+        }
+        Action::Window { op } => {
+            window::execute_window(op, target.ok_or("No active window.")?, speed, gate, id)
+        }
         Action::Launch { app } => {
             if app == "Settings" {
                 return open("ms-settings:");
@@ -369,18 +392,7 @@ pub fn execute(
                     path.display()
                 ));
             }
-            let opened = system("notepad.exe")
-                .and_then(|mut c| c.arg(&path).spawn().map_err(|e| e.to_string()))
-                .is_ok();
-            Ok(format!(
-                "Saved and verified {}. {}",
-                path.display(),
-                if opened {
-                    "Requested Notepad."
-                } else {
-                    "Could not start Notepad."
-                }
-            ))
+            Ok(format!("Saved and verified {}", path.display()))
         }
         other => {
             let t = target.ok_or("Choose a window.")?;
@@ -442,7 +454,21 @@ pub fn execute(
                         if GetAncestor(WindowFromPoint(point), GA_ROOT) != h {
                             return Err("Control is covered.".into());
                         }
-                        let _ = SetCursorPos(point.x, point.y);
+                        window::glide(h, point, speed, gate, id)?;
+                        t.checked()?;
+                        let current = node
+                            .CurrentBoundingRectangle()
+                            .map_err(|_| "Control moved.")?;
+                        if current != rect
+                            || GetForegroundWindow() != h
+                            || GetAncestor(WindowFromPoint(point), GA_ROOT) != h
+                            || !node
+                                .CurrentName()
+                                .is_ok_and(|s| s.to_string().eq_ignore_ascii_case(&label))
+                            || !node.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                        {
+                            return Err("Control changed. Click cancelled.".into());
+                        }
                     }
                     gate.check(id)?;
                     pat.Invoke().map_err(|e| e.to_string())?;
@@ -668,14 +694,31 @@ pub fn signature(t: &Target, area: Area) -> Result<String> {
             let prev = SelectObject(dc, bmp.into());
             SetStretchBltMode(dc, HALFTONE);
             ok = StretchBlt(dc, 0, 0, 40, 24, Some(src), x, y, width, height, SRCCOPY).as_bool();
+            SelectObject(dc, prev);
             if ok {
-                for y in 0..24 {
-                    for x in 0..40 {
-                        (GetPixel(dc, x, y).0 & 0xf0f0f0).hash(&mut hash)
-                    }
+                let mut pixels = [0u32; 40 * 24];
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 40,
+                    biHeight: 24,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                };
+                ok = GetDIBits(
+                    dc,
+                    bmp,
+                    0,
+                    24,
+                    Some(pixels.as_mut_ptr().cast()),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                ) == 24;
+                for pixel in pixels {
+                    (pixel & 0xf0f0f0).hash(&mut hash);
                 }
             }
-            SelectObject(dc, prev);
         }
         if !bmp.is_invalid() {
             let _ = DeleteObject(bmp.into());

@@ -1,4 +1,11 @@
-Defri 0.2 runtime notices
+Defri 0.3 runtime notices
+Streaming speech uses Vosk API 0.3.45 (Alpha Cephei Inc.) and
+vosk-model-small-en-us-0.15 under the Apache License 2.0 included below.
+Sources: https://github.com/alphacep/vosk-api and https://alphacephei.com/vosk/models
+The Windows wheel includes the MinGW GCC runtime libraries (GPL with GCC
+Runtime Library Exception) and winpthreads. See https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
+and https://github.com/mingw-w64/mingw-w64/tree/master/mingw-w64-libraries/winpthreads.
+
 Speech recognition weights from OpenAI Whisper, small, quantized to GGML Q5_1.
 
 MIT License

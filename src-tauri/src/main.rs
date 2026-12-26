@@ -7,6 +7,10 @@ mod desktop;
 #[cfg(any(windows, test))]
 mod model;
 #[cfg(windows)]
+mod packs;
+#[cfg(windows)]
+mod stream;
+#[cfg(windows)]
 fn main() {
     app::run()
 }

@@ -27,16 +27,31 @@ async function desktop(page: Page) {
           if (cmd === "windows")
             return [{ app: "Notepad", title: "Document", id: 2, pid: 3 }];
           if (cmd === "begin") return 1;
-          if (cmd === "transcribe") return "Open Calculator.";
+          if (cmd === "pack_status") return [true, true, true];
+          if (cmd === "stream_audio") return "Open Calculator.";
+          if (cmd === "transcribe") throw Error("Unnecessary full turn");
           if (cmd === "plan") {
             if (data.prompt === "slow")
               await new Promise((r) => Object.assign(window, { finish: r }));
             if (data.guide)
               return { kind: "answer", text: "Look in the toolbar." };
+            if (data.prompt === "minimize the window")
+              return {
+                kind: "window",
+                op: "minimize",
+                instant: true,
+                name: "Editor",
+              };
             if (!data.allow.launch) throw "Disabled in Permissions";
             return { kind: "launch", app: "Calculator" };
           }
-          if (cmd === "approve") return "Opened Calculator.";
+          if (cmd === "approve")
+            return requests.some(
+              (r) =>
+                r.cmd === "plan" && r.data.prompt === "minimize the window",
+            )
+              ? "Window minimized"
+              : "Opened Calculator.";
           if (cmd === "sample") return String(Date.now());
         },
       },
@@ -81,8 +96,7 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
   await expect(button(page, "Finish speaking")).toBeVisible();
-  await page.waitForTimeout(1700);
-  await button(page, "Finish speaking").click();
+  // Let the synthetic microphone's pause finish the turn automatically.
   await expect(button(page, "Approve once")).toBeVisible();
   expect(
     await page.evaluate(() =>
@@ -90,6 +104,19 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
     ),
   ).toBe(true);
   expect(await count(page, "approve")).toBe(0);
+  expect(await count(page, "transcribe")).toBe(0);
+  const blocks = await page.evaluate(() =>
+    (window as any).requests
+      .filter((r: any) => r.cmd === "stream_audio" && r.data.id !== null)
+      .map((r: any) => ({ end: r.data.end, bytes: atob(r.data.audio).length })),
+  );
+  expect(blocks.length).toBeGreaterThan(2);
+  expect(
+    blocks
+      .slice(0, -1)
+      .every((b: any) => !b.end && b.bytes > 0 && b.bytes <= 4096),
+  ).toBe(true);
+  expect(blocks.at(-1)).toEqual({ end: true, bytes: 0 });
   await button(page, "Approve once").click();
   await expect(page.getByText("Opened Calculator.")).toBeVisible();
   expect(await count(page, "approve")).toBe(1);
@@ -196,12 +223,11 @@ test("hands-free releases the microphone, speaks, rearms and stops on Escape", a
   await button(page, "Guide only").click();
   await button(page, "Hands-free").click();
   await expect
-    .poll(() => count(page, "transcribe"), { timeout: 11000 })
+    .poll(() => count(page, "stream_audio"), { timeout: 11000 })
     .toBeGreaterThan(0);
   await expect(
     page.getByText("Open Calculator.", { exact: true }),
   ).toBeVisible();
-  await button(page, "Finish speaking").click();
   await expect.poll(() => count(page, "speech")).toBe(1);
   await expect(page.getByText("Listening", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -228,4 +254,19 @@ test("detaching during review invalidates the proposal", async ({ page }) => {
   await page.locator(".connected").click();
   await expect(button(page, "Approve once")).toHaveCount(0);
   expect(await count(page, "approve")).toBe(0);
+});
+
+test("a window command runs once and collapses back to the bar", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await button(page, "Keyboard").click();
+  await page.getByLabel("Task", { exact: true }).fill("minimize the window");
+  await button(page, "Submit task").click();
+  await expect(page.getByRole("status")).toContainText("Window minimized");
+  await expect(button(page, "Keyboard")).toBeVisible();
+  expect(await count(page, "approve")).toBe(1);
+  expect(await count(page, "speech")).toBe(0);
 });

@@ -1,9 +1,11 @@
-use crate::model;
 use crate::{
     core::{quick, Action, Gate, Permissions, Result},
     desktop::{self, Target},
 };
+use crate::{model, packs, stream::Decoder};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -12,6 +14,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Session {
     gate: Gate,
+    active: Mutex<Option<Target>>,
+    decoder: Mutex<Option<Decoder>>,
+    downloading: AtomicBool,
+    cancel_download: AtomicBool,
     inference: Mutex<Option<tokio::task::AbortHandle>>,
     pending: Mutex<Option<(u64, Action, Option<Target>)>>,
     keys: Mutex<[bool; 2]>,
@@ -19,15 +25,25 @@ struct Session {
 }
 #[tauri::command]
 fn stop(state: State<Session>) {
-    begin(state);
+    begin(state, None);
 }
 #[tauri::command]
-fn begin(state: State<Session>) -> u64 {
+fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     if let Some(h) = state.overlay.lock().unwrap().take() {
         let _ = h.hide();
     }
     let mut task = state.inference.lock().unwrap();
     let id = state.gate.start();
+    *state.active.lock().unwrap() = if window == Some(true) {
+        desktop::window::foreground()
+    } else {
+        None
+    };
+    if let Ok(mut lock) = state.decoder.try_lock() {
+        if let Some(d) = lock.as_mut() {
+            d.reset();
+        }
+    }
     if let Some(inference) = task.take() {
         inference.abort();
     }
@@ -65,7 +81,11 @@ async fn position(win: tauri::WebviewWindow, mode: String) -> Result<()> {
     win.set_size(tauri::PhysicalSize::new(w, h)).map_err(err)?;
     win.set_position(tauri::PhysicalPosition::new(x, y))
         .map_err(err)?;
-    win.show().map_err(err)
+    win.show().map_err(err)?;
+    if mode == "task" || mode == "settings" {
+        win.set_focus().map_err(err)?;
+    }
+    Ok(())
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -92,7 +112,64 @@ async fn speech(app: AppHandle, id: u64, text: String, rate: i32) -> Result<()> 
     .map_err(err)?
 }
 #[tauri::command]
+async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool) -> Result<String> {
+    if audio.len() > 12000 {
+        return Err("Audio block too large.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Session>();
+        let mut lock = state.decoder.lock().unwrap();
+        if let Some(token) = id {
+            state.gate.check(token)?;
+        }
+        if lock.is_none() {
+            *lock = Some(Decoder::load(&root(&app)?)?);
+        }
+        let Some(token) = id else {
+            return Ok(String::new());
+        };
+        state.gate.check(token)?;
+        let data = STANDARD.decode(audio).map_err(err)?;
+        let engine = lock.as_mut().unwrap();
+        let result = engine.push(token, &data, end);
+        if state.gate.check(token).is_err() || result.is_err() {
+            engine.reset();
+        }
+        state.gate.check(token)?;
+        result
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+fn pack_status(app: AppHandle) -> Result<[bool; 3]> {
+    Ok(packs::installed(&root(&app)?))
+}
+#[tauri::command]
+fn cancel_pack(state: State<Session>) {
+    state.cancel_download.store(true, Ordering::Release);
+}
+#[tauri::command]
+async fn install_pack(app: AppHandle, index: usize) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = root(&app)?;
+        let s = app.state::<Session>();
+        if s.downloading.swap(true, Ordering::AcqRel) {
+            return Err("Download in progress.".into());
+        }
+        s.cancel_download.store(false, Ordering::Release);
+        let result = packs::install(&app, &path, index, &s.cancel_download);
+        s.downloading.store(false, Ordering::Release);
+        result
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
 async fn transcribe(app: AppHandle, id: u64, audio: String, language: String) -> Result<String> {
+    if !pack_status(app.clone())?[0] {
+        return Err("Add multilingual speech in Settings → Downloads, or select English.".into());
+    }
     let state = app.state::<Session>();
     let task = {
         let mut current = state.inference.lock().unwrap();
@@ -186,11 +263,11 @@ async fn plan(
     id: u64,
     prompt: String,
     allow: Permissions,
-    target: Option<Target>,
+    mut target: Option<Target>,
     image: bool,
     area: desktop::Area,
     guide: bool,
-) -> Result<Action> {
+) -> Result<Value> {
     let session = app.state::<Session>();
     session.gate.check(id)?;
     if target.is_some() && !allow.inspect {
@@ -199,14 +276,16 @@ async fn plan(
     if prompt.trim().is_empty() || prompt.len() > 6000 {
         return Err("Use a shorter instruction.".into());
     }
-    let action = if let Some(a) = quick(&prompt).filter(|action| {
-        !guide
-            && (target.is_some()
-                || !matches!(action, Action::Focus { .. })
-                || prompt.to_ascii_lowercase().starts_with("highlight "))
-    }) {
+    let action = if let Some(a) = quick(&prompt).filter(|_| !guide) {
         a
     } else {
+        let installed = pack_status(app.clone())?;
+        if !installed[1] {
+            return Err("I didn’t recognize a command. Try “minimize the window” or add Guidance in Settings → Downloads for questions.".into());
+        }
+        if image && !installed[2] {
+            return Err("Add Vision in Settings → Downloads or turn off the snapshot.".into());
+        }
         let (labels, pixels) = if let Some(t) = target.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -220,13 +299,8 @@ async fn plan(
         let task = {
             let mut current = session.inference.lock().unwrap();
             session.gate.check(id)?;
-            let handle = tauri::async_runtime::spawn(model::infer(
-                root(&app)?,
-                prompt,
-                labels,
-                pixels,
-                guide,
-            ));
+            let handle =
+                tauri::async_runtime::spawn(model::infer(root(&app)?, prompt, labels, pixels));
             *current = Some(handle.inner().abort_handle());
             handle
         };
@@ -237,7 +311,37 @@ async fn plan(
         response.map_err(|e| e.to_string())??
     };
     action.validate()?;
+    if matches!(action, Action::Window { .. } | Action::Switch { .. }) && !allow.window {
+        return Err("Enable Window access in Settings → Access to control your active app.".into());
+    }
     allow.check(&action)?;
+    let mut response = serde_json::to_value(&action).map_err(err)?;
+    if let Action::Switch { app: requested } = &action {
+        let chosen = if let Some(t) = target {
+            if t.app != *requested {
+                return Err("Detach the current window before switching apps.".into());
+            }
+            t
+        } else {
+            let mut candidates = desktop::list().into_iter().filter(|t| t.app == *requested);
+            let first = candidates
+                .next()
+                .ok_or("No matching open window. Launch the app first.")?;
+            if candidates.next().is_some() {
+                return Err("Several windows match. Attach the one you want.".into());
+            }
+            first
+        };
+        response["name"] = json!(chosen.title);
+        response["instant"] = json!(true);
+        target = Some(chosen);
+    }
+    if let Action::Window { op } = &action {
+        let chosen = desktop::window::resolve(*op, target, session.active.lock().unwrap().clone())?;
+        response["name"] = json!(chosen.title);
+        response["instant"] = json!(op.instant());
+        target = Some(chosen);
+    }
     if matches!(
         action,
         Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. }
@@ -250,10 +354,10 @@ async fn plan(
     if !matches!(action, Action::Answer { .. }) {
         *pending = Some((id, action.clone(), target))
     }
-    Ok(action)
+    Ok(response)
 }
 #[tauri::command]
-async fn approve(app: AppHandle, id: u64) -> Result<String> {
+async fn approve(app: AppHandle, id: u64, speed: u32) -> Result<String> {
     let state = app.state::<Session>();
     let (_, action, target) = {
         let mut pending = state.pending.lock().unwrap();
@@ -282,7 +386,7 @@ async fn approve(app: AppHandle, id: u64) -> Result<String> {
         } else {
             None
         };
-        desktop::execute(action, target, dir, &session.gate, id)
+        desktop::execute(action, target, dir, speed, &session.gate, id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -298,6 +402,11 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            if let Some(w) = app.get_webview_window("main") {
+                desktop::window::remember_activation(::windows::Win32::Foundation::HWND(
+                    w.hwnd()?.0,
+                ));
+            }
             let toggle = app
                 .global_shortcut()
                 .on_shortcut("Ctrl+Shift+Space", |app, _, e| {
@@ -306,9 +415,13 @@ pub fn run() {
                     }
                     if e.state == ShortcutState::Pressed {
                         if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                            if w.is_minimized().unwrap_or(false) {
+                                let _ = w.unminimize();
+                            }
+                            if !w.is_visible().unwrap_or(true) {
+                                let _ = w.show();
+                            }
+
                             let _ = w.emit("summon", ());
                         }
                     }
@@ -327,7 +440,20 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            begin, stop, position, hardware, windows, speech, transcribe, sample, plan, approve,
+            begin,
+            stop,
+            position,
+            hardware,
+            windows,
+            speech,
+            transcribe,
+            sample,
+            plan,
+            approve,
+            stream_audio,
+            pack_status,
+            install_pack,
+            cancel_pack,
             quit
         ])
         .run(tauri::generate_context!())

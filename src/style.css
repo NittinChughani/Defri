@@ -670,3 +670,22 @@ textarea::placeholder {
     gap: 3px;
   }
 }
+
+.receipt {
+  padding: 19px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--fg);
+}
+.receipt svg {
+  color: var(--glow);
+}
+.listen .surface:has(.receipt) {
+  max-width: 280px;
+  border-radius: 34px;
+}
+.listen .surface {
+  animation-duration: 180ms;
+}
