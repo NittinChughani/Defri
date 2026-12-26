@@ -1,0 +1,504 @@
+// Only explicitly chosen top-level windows may be read or controlled.
+use crate::core::{save_new, Action, Gate, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use windows::{
+    core::{BOOL, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
+        System::{Com::*, SystemInformation::GetSystemDirectoryW, Threading::*},
+        UI::{Accessibility::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    },
+};
+
+#[derive(Serialize, Deserialize, PartialEq, Clone, Debug)]
+pub struct Target {
+    pub id: isize,
+    pub pid: u32,
+    pub app: String,
+    pub title: String,
+}
+fn identify(hwnd: HWND) -> Option<Target> {
+    unsafe {
+        let mut title = [0; 512];
+        let len = GetWindowTextW(hwnd, &mut title);
+        if len <= 0 || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut name = [0; 1024];
+        let mut n = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(name.as_mut_ptr()),
+            &mut n,
+        );
+        let _ = CloseHandle(handle);
+        ok.ok()?;
+        let path = String::from_utf16_lossy(&name[..n as usize]);
+        let app = match Path::new(&path)
+            .file_name()?
+            .to_str()?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "notepad.exe" => "Notepad",
+            "calculatorapp.exe" | "calculator.exe" => "Calculator",
+            "msedge.exe" => "Edge",
+            "chrome.exe" => "Chrome",
+            "firefox.exe" => "Firefox",
+            _ => return None,
+        };
+        Some(Target {
+            id: hwnd.0 as isize,
+            pid,
+            app: app.into(),
+            title: String::from_utf16_lossy(&title[..len as usize]),
+        })
+    }
+}
+pub fn list() -> Vec<Target> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        if let Some(t) = identify(h) {
+            (*(data.0 as *mut Vec<Target>)).push(t)
+        }
+        BOOL(1)
+    }
+    let mut found = Vec::new();
+    // EnumWindows calls visit synchronously on the caller thread.
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
+}
+impl Target {
+    fn checked(&self) -> Result<HWND> {
+        let h = HWND(self.id as _);
+        if identify(h).as_ref() != Some(self) || unsafe { IsIconic(h) }.as_bool() {
+            return Err("Window changed or minimized. Restore and reselect it.".into());
+        }
+        Ok(h)
+    }
+}
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+fn automation() -> Result<(Apartment, IUIAutomation)> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let apartment = Apartment;
+        let client = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| e.to_string())?;
+        Ok((apartment, client))
+    }
+}
+fn controls(
+    ui: &IUIAutomation,
+    h: HWND,
+    gate: &Gate,
+    id: u64,
+) -> Result<Vec<(String, IUIAutomationElement)>> {
+    unsafe {
+        let walker = ui.ControlViewWalker().map_err(|e| e.to_string())?;
+        let root = ui.ElementFromHandle(h).map_err(|e| e.to_string())?;
+        let mut found = Vec::new();
+        let mut stack = vec![(root, 0)];
+        for _ in 0..320 {
+            gate.check(id)?;
+            let Some((node, depth)) = stack.pop() else {
+                break;
+            };
+            if depth > 0 {
+                if let Ok(next) = walker.GetNextSiblingElement(&node) {
+                    stack.push((next, depth))
+                }
+            }
+            if !matches!(node.CurrentIsPassword(), Ok(BOOL(0))) {
+                continue;
+            }
+            if depth < 20 {
+                if let Ok(child) = walker.GetFirstChildElement(&node) {
+                    stack.push((child, depth + 1))
+                }
+            }
+            if depth == 0 || !matches!(node.CurrentIsOffscreen(), Ok(BOOL(0))) {
+                continue;
+            }
+            let Ok(kind) = node.CurrentControlType() else {
+                continue;
+            };
+            if ![
+                UIA_ButtonControlTypeId,
+                UIA_HyperlinkControlTypeId,
+                UIA_MenuItemControlTypeId,
+                UIA_TabItemControlTypeId,
+                UIA_CheckBoxControlTypeId,
+            ]
+            .contains(&kind)
+            {
+                continue;
+            }
+            if let Ok(name) = node.CurrentName() {
+                let label = name.to_string();
+                if !label.is_empty() && label.len() <= 180 {
+                    found.push((label, node))
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+pub fn observe(
+    t: &Target,
+    gate: &Gate,
+    id: u64,
+    image: bool,
+) -> Result<(Vec<String>, Option<Vec<u8>>)> {
+    let h = t.checked()?;
+    let (_apt, ui) = automation()?;
+    let names = controls(&ui, h, gate, id)?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    gate.check(id)?;
+    t.checked()?;
+    let pixels = if image { Some(capture(h)?) } else { None };
+    t.checked()?;
+    gate.check(id)?;
+    Ok((names, pixels))
+}
+fn capture(h: HWND) -> Result<Vec<u8>> {
+    // Request only the selected client area. Never substitute a screen grab.
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(h, &mut rect) }.map_err(|e| e.to_string())?;
+    let (w, hgt) = (rect.right, rect.bottom);
+    if w < 1 || hgt < 1 || w > 7680 || hgt > 4320 {
+        return Err("Resize the window to capture it.".into());
+    }
+    let mut bytes = vec![0u8; (w * hgt * 4) as usize];
+    let lines = unsafe {
+        let source = GetDC(Some(h));
+        if source.is_invalid() {
+            return Err("Capture unavailable".into());
+        }
+        let dc = CreateCompatibleDC(Some(source));
+        let bmp = CreateCompatibleBitmap(source, w, hgt);
+        let _ = ReleaseDC(Some(h), source);
+        let mut count = 0;
+        if !dc.is_invalid() && !bmp.is_invalid() {
+            let prev = SelectObject(dc, bmp.into());
+            let ok = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(3)).as_bool();
+            SelectObject(dc, prev);
+            if ok {
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -hgt,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                };
+                count = GetDIBits(
+                    dc,
+                    bmp,
+                    0,
+                    hgt as u32,
+                    Some(bytes.as_mut_ptr().cast()),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp.into());
+        }
+        if !dc.is_invalid() {
+            let _ = DeleteDC(dc);
+        }
+        count
+    };
+    if lines != hgt || bytes.iter().all(|&v| v == 0) {
+        return Err(
+            "This window cannot be captured. Switch off image access to use control labels.".into(),
+        );
+    }
+    let step = ((w.max(hgt) + 1439) / 1440) as usize;
+    let mut rgb = Vec::new();
+    for row in bytes.chunks_exact(w as usize * 4).step_by(step) {
+        for px in row.chunks_exact(4).step_by(step) {
+            rgb.extend([px[2], px[1], px[0]])
+        }
+    }
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(
+        &mut data,
+        (w as u32).div_ceil(step as u32),
+        (hgt as u32).div_ceil(step as u32),
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut out| out.write_image_data(&rgb))
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+fn system(name: &str) -> Result<Command> {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("System directory unavailable.".into());
+    }
+    Ok(Command::new(
+        PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(name),
+    ))
+}
+fn open(uri: &str) -> Result<String> {
+    let code = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR::null(),
+            &HSTRING::from(uri),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if code.0 as isize <= 32 {
+        return Err("Windows could not open this address.".into());
+    }
+    Ok("Windows accepted the request. Check the destination in the opened app.".into())
+}
+pub fn execute(
+    action: Action,
+    target: Option<Target>,
+    dir: Option<PathBuf>,
+    gate: &Gate,
+    id: u64,
+) -> Result<String> {
+    gate.check(id)?;
+    action.validate()?;
+    match action {
+        Action::Answer { text } => Ok(text),
+        Action::Launch { app } => {
+            if app == "Settings" {
+                return open("ms-settings:");
+            }
+            let mut cmd = system(if app == "Calculator" {
+                "calc.exe"
+            } else {
+                "notepad.exe"
+            })?;
+            gate.check(id)?;
+            cmd.spawn().map_err(|e| e.to_string())?;
+            Ok(format!("Launched {app}."))
+        }
+        Action::Browse { url } => open(&url),
+        Action::Note { name, text } => {
+            let dir = dir.ok_or("Choose a destination first.")?;
+            let path = save_new(&dir, &name, &text)?;
+            if gate.check(id).is_err() {
+                return Ok(format!(
+                    "Saved and verified {}. Stopped before opening.",
+                    path.display()
+                ));
+            }
+            let opened = system("notepad.exe")
+                .and_then(|mut c| c.arg(&path).spawn().map_err(|e| e.to_string()))
+                .is_ok();
+            Ok(format!(
+                "Saved and verified {}. {}",
+                path.display(),
+                if opened {
+                    "Requested Notepad."
+                } else {
+                    "Could not start Notepad."
+                }
+            ))
+        }
+        other => {
+            let t = target.ok_or("Choose a window.")?;
+            let h = t.checked()?;
+            let (_apt, ui) = automation()?;
+            let items = if matches!(other, Action::Type { .. }) {
+                vec![]
+            } else {
+                controls(&ui, h, gate, id)?
+            };
+            gate.check(id)?;
+            t.checked()?;
+            match other {
+                Action::Inspect {} => Ok(if items.is_empty() {
+                    "No visible controls exposed by this window.".into()
+                } else {
+                    items
+                        .into_iter()
+                        .map(|(s, _)| s)
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                }),
+                Action::Click { label } => unsafe {
+                    let mut matches = items.iter().filter(|(s, _)| s.eq_ignore_ascii_case(&label));
+                    let (_, node) = matches
+                        .next()
+                        .ok_or("No matching visible control. Inspect the window first.")?;
+                    if matches.next().is_some() {
+                        return Err("Several controls match. Select a unique label.".into());
+                    }
+                    let pat = node
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .map_err(|_| "This control does not support clicking.")?;
+                    let _ = SetForegroundWindow(h);
+                    std::thread::sleep(Duration::from_millis(100));
+                    t.checked()?;
+                    gate.check(id)?;
+                    if GetForegroundWindow() != h
+                        || node
+                            .CurrentName()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                            .to_lowercase()
+                            != label.to_lowercase()
+                    {
+                        return Err("Target changed. Click cancelled.".into());
+                    }
+                    if let Ok(rect) = node.CurrentBoundingRectangle() {
+                        let point = POINT {
+                            x: (rect.left + rect.right) / 2,
+                            y: (rect.top + rect.bottom) / 2,
+                        };
+                        if GetAncestor(WindowFromPoint(point), GA_ROOT) != h {
+                            return Err("Control is covered.".into());
+                        }
+                        let _ = SetCursorPos(point.x, point.y);
+                    }
+                    gate.check(id)?;
+                    pat.Invoke().map_err(|e| e.to_string())?;
+                    Ok(format!("Invoked “{label}”. Check the result in {}.", t.app))
+                },
+                Action::Type { text } if t.app == "Notepad" => unsafe {
+                    let _ = SetForegroundWindow(h);
+                    std::thread::sleep(Duration::from_millis(120));
+                    let edit = ui.GetFocusedElement().map_err(|e| e.to_string())?;
+                    let child = edit
+                        .CurrentNativeWindowHandle()
+                        .map_err(|e| e.to_string())?;
+                    let mut class = [0u16; 80];
+                    let len = GetClassNameW(child, &mut class);
+                    let typ = String::from_utf16_lossy(&class[..len as usize]).to_ascii_lowercase();
+                    let mut length = 0usize;
+                    if SendMessageTimeoutW(
+                        child,
+                        WM_GETTEXTLENGTH,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        300,
+                        Some(&mut length),
+                    )
+                    .0 == 0
+                        || length != 0
+                        || !matches!(typ.as_str(), "edit" | "richeditd2dpt" | "richedit50w")
+                        || GetAncestor(child, GA_ROOT) != h
+                        || !matches!(edit.CurrentIsPassword(), Ok(BOOL(0)))
+                        || (typ == "edit" && GetParent(child).ok() != Some(h))
+                    {
+                        return Err("Focus a blank Notepad document first.".into());
+                    }
+                    t.checked()?;
+                    for unit in text
+                        .replace("\r\n", "\n")
+                        .replace('\n', "\r")
+                        .encode_utf16()
+                    {
+                        gate.check(id)?;
+                        if GetForegroundWindow() != h
+                            || GetAncestor(child, GA_ROOT) != h
+                            || !edit.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
+                        {
+                            return Err("Focus changed. Check for partial text.".into());
+                        }
+                        if SendMessageTimeoutW(
+                            child,
+                            WM_CHAR,
+                            WPARAM(unit as usize),
+                            LPARAM(0),
+                            SMTO_ABORTIFHUNG,
+                            300,
+                            None,
+                        )
+                        .0 == 0
+                        {
+                            return Err("Typing interrupted. Check the document.".into());
+                        }
+                    }
+                    gate.check(id)?;
+                    let mut actual = vec![0u16; text.len() * 2 + 2];
+                    let mut n = 0usize;
+                    if GetForegroundWindow() != h
+                        || GetAncestor(child, GA_ROOT) != h
+                        || SendMessageTimeoutW(
+                            child,
+                            WM_GETTEXT,
+                            WPARAM(actual.len()),
+                            LPARAM(actual.as_mut_ptr() as isize),
+                            SMTO_ABORTIFHUNG,
+                            300,
+                            Some(&mut n),
+                        )
+                        .0 == 0
+                        || n >= actual.len()
+                        || normalized(&String::from_utf16_lossy(&actual[..n])) != normalized(&text)
+                    {
+                        return Err(
+                            "Could not verify the typed text. Check the document before retrying."
+                                .into(),
+                        );
+                    }
+                    Ok("Verified the text in Notepad. Review before saving.".into())
+                },
+                _ => Err("Typing is limited to a blank Notepad document.".into()),
+            }
+        }
+    }
+}
+
+fn normalized(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_stale_window() {
+        let stale = Target {
+            id: 0,
+            pid: 0,
+            app: "Notepad".into(),
+            title: "Missing".into(),
+        };
+        assert!(stale.checked().is_err());
+    }
+    #[test]
+    fn win32_paths_and_line_endings() {
+        let executable = system("notepad.exe").unwrap();
+        assert!(Path::new(executable.get_program()).is_absolute());
+        assert_eq!(normalized("a\r\nb\rc"), "a\nb\nc");
+    }
+}
