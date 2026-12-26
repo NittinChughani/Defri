@@ -4,6 +4,8 @@ mod app;
 mod core;
 #[cfg(windows)]
 mod desktop;
+#[cfg(any(windows, test))]
+mod model;
 #[cfg(windows)]
 fn main() {
     app::run()

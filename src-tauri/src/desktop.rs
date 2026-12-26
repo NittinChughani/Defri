@@ -377,7 +377,13 @@ pub fn execute(
                     {
                         return Err("Target changed. Click cancelled.".into());
                     }
-                    if let Ok(rect) = node.CurrentBoundingRectangle() {
+                    {
+                        let rect = node
+                            .CurrentBoundingRectangle()
+                            .map_err(|_| "Control position unavailable.")?;
+                        if rect.right <= rect.left || rect.bottom <= rect.top {
+                            return Err("Control is no longer visible.".into());
+                        }
                         let point = POINT {
                             x: (rect.left + rect.right) / 2,
                             y: (rect.top + rect.bottom) / 2,
@@ -485,6 +491,35 @@ fn normalized(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captures_only_a_test_window() {
+        use windows::core::w;
+        // Standard Windows control in this process, with no access to other windows.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("BUTTON"),
+                w!("Defri capture test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                240,
+                90,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let result = capture(window);
+            DestroyWindow(window).unwrap();
+            let bytes = result.unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            assert_eq!((decoder.info().width, decoder.info().height), (240, 90));
+        }
+    }
     #[test]
     fn rejects_stale_window() {
         let stale = Target {

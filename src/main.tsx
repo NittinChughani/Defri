@@ -183,6 +183,7 @@ function App() {
   const [target, attach] = useState<Target>(),
     [image, setImage] = useState(false),
     [targets, setTargets] = useState<Target[]>([]);
+  const [finding, setFinding] = useState(false);
   const [snapshot, setSnapshot] = useState(false);
   const [modal, show] = useState<"" | "connect" | "welcome" | "keys">(""),
     dialog = useRef<HTMLDialogElement>(null);
@@ -233,6 +234,8 @@ function App() {
     focus();
   }
   function detach() {
+    setTargets([]);
+    setSnapshot(false);
     attach(undefined);
     setImage(false);
   }
@@ -268,6 +271,7 @@ function App() {
       .catch((e) => fail(String(e)));
     const hooks = [
       listen("summon", () => {
+        if (dialog.current?.open) return;
         if (!compact.current) void toggle();
         else focus();
       }),
@@ -281,15 +285,18 @@ function App() {
   useEffect(() => {
     if (modal) {
       dialog.current?.showModal();
-    } else dialog.current?.close();
+    } else {
+      dialog.current?.close();
+      setTargets([]);
+    }
   }, [modal]);
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (modal) return;
       if (e.key === "Escape") {
         if (locked) halt();
-        else if (mini) void toggle();
         else if (result || error) reset();
+        else if (mini) void toggle();
       }
       if (
         e.ctrlKey &&
@@ -311,6 +318,7 @@ function App() {
       return;
     }
     setTargets([]);
+    setFinding(desktop);
     setSnapshot(false);
     show("connect");
     if (desktop)
@@ -319,6 +327,8 @@ function App() {
       } catch (e) {
         show("");
         fail(String(e));
+      } finally {
+        setFinding(false);
       }
   }
   function done(title: string, detail: string) {
@@ -366,6 +376,7 @@ function App() {
     } catch (e) {
       if (current === serial.current) {
         setBusy("");
+        detach();
         fail(String(e));
       }
     }
@@ -387,7 +398,7 @@ function App() {
   }
   const gb = (n: number) => (n / 1073741824).toFixed(1) + " GB";
   const home = (
-    <div className="home">
+    <div className={plan || result ? "home focused" : "home"}>
       {!mini && (
         <div className="hero">
           <Silk motion={motion} />
@@ -406,7 +417,7 @@ function App() {
             </button>
           </div>
         ) : plan ? (
-          <div className="card review">
+          <div className="card review" aria-live="polite">
             <h3>
               <ShieldCheck />
               Review action
@@ -457,7 +468,7 @@ function App() {
             </div>
           </div>
         ) : result ? (
-          <div className="card review">
+          <div className="card review" aria-live="polite">
             <h3>
               <CheckCircle2 />
               {result.title}
@@ -577,7 +588,11 @@ function App() {
             </div>
             <div className="examples">
               {examples.slice(0, 4).map(({ icon: Icon, title, cmd, color }) => (
-                <button key={title} onClick={() => choose(cmd)}>
+                <button
+                  key={title}
+                  aria-label={title}
+                  onClick={() => choose(cmd)}
+                >
                   <Icon className={color} />
                   {title}
                   <ArrowUpRight />
@@ -704,7 +719,12 @@ function App() {
                 "",
                 ...Array.from(new Set([...options, ...(model ? [model] : [])])),
               ].map((m) => (
-                <button className="item" key={m} onClick={() => setModel(m)}>
+                <button
+                  className="item"
+                  key={m}
+                  aria-pressed={m === model}
+                  onClick={() => setModel(m)}
+                >
                   <Layers />
                   <span>
                     {m || "Quick commands only"}
@@ -720,14 +740,42 @@ function App() {
                 </button>
               ))}
             </section>
-            <p>{status}</p>
+            <p role="status">{status}</p>
+            {hw && (
+              <div className="memory">
+                <div className="line">
+                  <h3>System memory</h3>
+                  <small>{gb(hw.available)} free</small>
+                </div>
+                <meter
+                  min={0}
+                  max={hw.ram}
+                  value={hw.ram - hw.available}
+                  aria-label="Memory in use"
+                />
+                <p>
+                  {hw.available < 4 * 1073741824
+                    ? "Memory is tight. Try quick commands or close other apps before loading a model."
+                    : hw.available < 8 * 1073741824
+                      ? "Start with a small text model. Snapshots need a vision model and additional memory."
+                      : "Try a compact vision model if you plan to attach snapshots."}
+                </p>
+              </div>
+            )}
             <h3>Connect Ollama</h3>
             <p>
               Install Ollama for Windows from ollama.com, then download a local
-              vision model such as qwen3-vl:4b in Ollama. Keep it running and
-              select Refresh above. Defri connects only to 127.0.0.1 on port
+              model. For snapshots choose a vision model. Keep Ollama running
+              and select Refresh above. Defri connects only to 127.0.0.1 on port
               11434. Use a trusted local installation.
             </p>
+            <button
+              className="setup-link"
+              disabled={!allow.browse}
+              onClick={() => choose("Open https://ollama.com/download/windows")}
+            >
+              Get Ollama for Windows <ArrowUpRight />
+            </button>
           </>
         )}
         {page === "Permissions" && (
@@ -907,6 +955,7 @@ function App() {
           )}
           <button
             className="float"
+            aria-label={mini ? "Expand" : "Floating mode"}
             title={mini ? "Expand" : "Floating mode"}
             onClick={toggle}
           >
@@ -970,14 +1019,15 @@ function App() {
                 <ChevronRight />
               </button>
             ))}
-            {!targets.length && (
+            {finding && <p role="status">Looking for visible windows…</p>}
+            {!finding && !targets.length && (
               <p>
                 {desktop
                   ? "No supported window found yet."
                   : "Available in the Windows app."}
               </p>
             )}
-            <button onClick={connect}>
+            <button disabled={finding} onClick={connect}>
               <RefreshCw /> Refresh
             </button>
           </>

@@ -21,8 +21,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: npm run tauri -- build --bundles nsis
+      - run: cargo test --locked --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
+      - name: Check the Windows application
+        shell: powershell
+        run: ./tests/windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Defri Windows
