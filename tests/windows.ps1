@@ -12,6 +12,7 @@ Write-Output "Installer size $($setup.Length) bytes"
 $installedSize = (Get-ChildItem $install -File -Recurse | Measure-Object -Property Length -Sum).Sum
 Write-Output "Installed files $installedSize bytes"
 Get-Content (Join-Path $env:RUNNER_TEMP "voice.timings.txt")
+Get-Content (Join-Path $env:RUNNER_TEMP "voice.browser.timings.txt")
 if ($setup.Length -gt 1150MB) { throw "Offline installer exceeded its size budget" }
 foreach ($file in @("speech/multi.bin","vision/model.gguf","vision/projector.gguf","english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/whisper-cli.exe","vision/llama-server.exe")) {
     $copy = Get-FileHash "$install/runtime/$file"

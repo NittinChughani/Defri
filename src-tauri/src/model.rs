@@ -94,13 +94,14 @@ struct Standby {
     job: Job,
     root: PathBuf,
     language: String,
+    short: bool,
     since: std::time::Instant,
 }
 #[cfg(test)]
 pub static REPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STANDBY: tokio::sync::Mutex<Option<Standby>> = tokio::sync::Mutex::const_new(None);
 
-fn recognizer(root: &Path, language: &str) -> Result<Standby> {
+fn recognizer(root: &Path, language: &str, short: bool) -> Result<Standby> {
     if !matches!(language, "en" | "ur" | "auto") { return Err("Invalid language.".into()); }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)).to_string();
     let child = command(&root.join("speech"), "whisper-cli.exe")
@@ -112,6 +113,9 @@ fn recognizer(root: &Path, language: &str) -> Result<Standby> {
             "-ng",
             "-t",
             &threads,
+            // 512 encoder positions span 10.24 s. Use this only for up to
+            // 8 s of PCM so short requests do not encode 30 s of padding.
+            "-ac", if short { "512" } else { "0" },
             "-bs", "1",
             "-bo", "1",
             "-nf",
@@ -129,7 +133,7 @@ fn recognizer(root: &Path, language: &str) -> Result<Standby> {
         .spawn()
         .map_err(|_| "Speech files unavailable. Repair the Defri installation.")?;
     let job = contain(&child)?;
-    Ok(Standby {child, job, root: root.to_path_buf(), language: language.into(), since: std::time::Instant::now()})
+    Ok(Standby {child, job, short, root: root.to_path_buf(), language: language.into(), since: std::time::Instant::now()})
 }
 
 impl Standby {
@@ -142,7 +146,7 @@ pub async fn prepare(root: PathBuf, language: String) -> Result<()> {
     let mut slot = STANDBY.lock().await;
     if !slot.as_mut().is_some_and(|s| s.usable(&root, &language)) {
         slot.take();
-        *slot = Some(recognizer(&root, &language)?);
+        *slot = Some(recognizer(&root, &language, true)?);
     }
     let since = std::time::Instant::now();
     slot.as_mut().unwrap().since = since;
@@ -154,18 +158,23 @@ pub async fn prepare(root: PathBuf, language: String) -> Result<()> {
     Ok(())
 }
 
+fn short_turn(pcm_bytes: usize) -> bool {
+    pcm_bytes <= 8 * 16000 * 2
+}
+
 pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Result<String> {
     if !matches!(language.as_str(), "en" | "ur" | "auto") || audio.len() > 1280000 {
         return Err("Invalid speech options.".into());
     }
     let wav = wave(&STANDARD.decode(audio).map_err(err)?)?;
     let budget = Duration::from_secs(7 + (wav.len() / 32000).min(15) as u64);
+    let short = short_turn(wav.len() - 44);
     let standby = STANDBY.lock().await.take();
     let Standby {mut child, job: _job, ..} = match standby {
-        Some(mut process) if process.root == root && process.language == language => {
-            if process.usable(&root, &language) { process } else { recognizer(&root, &language)? }
+        Some(mut process) if process.short == short && process.root == root && process.language == language => {
+            if process.usable(&root, &language) { process } else { recognizer(&root, &language, short)? }
         }
-        _ => recognizer(&root, &language)?,
+        _ => recognizer(&root, &language, short)?,
     };
     let output = timeout(budget, async move {
         let mut input = child.stdin.take().unwrap();
@@ -395,6 +404,12 @@ pub async fn run(
 mod tests {
     use super::*;
     #[test]
+    fn long_turns_keep_full_encoder_context() {
+        assert!(short_turn(8 * 32000));
+        assert!(!short_turn(8 * 32000 + 2));
+        assert!(!short_turn(28 * 32000));
+    }
+    #[test]
     fn speech_format() {
         let pcm = vec![0; 32000];
         let bytes = wave(&pcm).unwrap();
@@ -441,6 +456,7 @@ mod tests {
         let warm_pid = rt.block_on(async { STANDBY.lock().await.as_ref().unwrap().child.id() });
         rt.block_on(prepare(root.clone(), "en".into())).unwrap();
         assert_eq!(warm_pid, rt.block_on(async { STANDBY.lock().await.as_ref().unwrap().child.id() }));
+        let started = std::time::Instant::now();
         let spoken = rt
             .block_on(transcribe(
                 root.clone(),
@@ -453,16 +469,22 @@ mod tests {
             "Speech check: {spoken}"
         );
         assert!(rt.block_on(async { STANDBY.lock().await.is_none() }));
+        let warm = started.elapsed();
         let browser_wav = std::path::PathBuf::from(std::env::var_os("DEFRI_TEST_WAV").unwrap()).with_extension("browser.wav");
-        let audio = std::fs::read(browser_wav).unwrap();
+        let audio = std::fs::read(&browser_wav).unwrap();
         let start = audio.windows(4).position(|v| v==b"data").unwrap()+8;
+        let started = std::time::Instant::now();
         let actual = rt.block_on(transcribe(root, STANDARD.encode(&audio[start..]), "en".into())).unwrap();
+        std::fs::write(browser_wav.with_extension("timings.txt"), format!("Synthetic secondary recognition on two different phrases, prepared Calculator {} ms, cold Instagram {} ms", warm.as_millis(), started.elapsed().as_millis())).unwrap();
         let routed = crate::route::Request::new(&actual).direct().unwrap_or_else(|e| panic!("{actual}: {e}"));
         assert!(matches!(routed.as_deref(),Some([Action::Browser{app,url}]) if app=="Brave" && url=="https://www.instagram.com/"),"{actual}");
     }
     #[cfg(windows)]
     #[test]
     fn local_text_and_vision() {
+        // As in Session, speech verification and the local planner do not
+        // simultaneously compete for every logical CPU.
+        let _replay = REPLAY.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("DEFRI_TEST_WAV").is_none() {
             return;
         }

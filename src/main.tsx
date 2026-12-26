@@ -726,7 +726,13 @@ function App() {
                 );
                 if (now !== seq.current) return;
                 phrase = final.text;
-                retry = final.retry && !!packs[0];
+                if (final.retry && !packs[0]) {
+                  write(phrase);
+                  throw Error(
+                    "Check the words or add multilingual speech in Settings → Downloads.",
+                  );
+                }
+                retry = final.retry;
                 if (retry) write(phrase);
               } catch (e) {
                 // A silent turn is not a signal to guess with another model.
