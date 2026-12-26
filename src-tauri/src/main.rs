@@ -12,5 +12,5 @@ fn main() {
 }
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("The Phase 1 desktop build requires Windows.")
+    eprintln!("The desktop build requires Windows.")
 }

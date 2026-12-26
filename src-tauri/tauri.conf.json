@@ -1,6 +1,6 @@
 {
   "productName": "Defri",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.nittinchughani.defri",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,12 +13,14 @@
       {
         "label": "main",
         "title": "Defri",
-        "width": 1100,
-        "height": 760,
-        "minWidth": 730,
-        "minHeight": 565,
-        "center": true,
-        "backgroundColor": "#0c0e13"
+        "width": 540,
+        "height": 608,
+        "visible": false,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "resizable": false,
+        "center": true
       }
     ],
     "security": {
@@ -27,7 +29,12 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/icon.ico", "icons/icon.png"]
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
   }
 }

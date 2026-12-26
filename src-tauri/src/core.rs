@@ -16,6 +16,7 @@ pub enum Action {
     Note { name: String, text: String },
     Inspect {},
     Click { label: String },
+    Focus { label: String },
     Type { text: String },
     Answer { text: String },
 }
@@ -35,7 +36,7 @@ impl Permissions {
             Action::Launch { .. } => self.launch,
             Action::Browse { .. } => self.browse,
             Action::Note { .. } => self.note,
-            Action::Inspect {} => self.inspect,
+            Action::Inspect {} | Action::Focus { .. } => self.inspect,
             Action::Click { .. } => self.inspect && self.click,
             Action::Type { .. } => self.inspect && self.r#type,
         };
@@ -59,7 +60,9 @@ impl Action {
             Self::Browse { url } => safe_site(url),
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
             Self::Inspect {} => true,
-            Self::Click { label } => plain(label, 180) && !label.chars().any(char::is_control),
+            Self::Click { label } | Self::Focus { label } => {
+                plain(label, 180) && !label.chars().any(char::is_control)
+            }
             Self::Type { text } => plain(text, 4000),
             Self::Answer { text } => plain(text, 24000),
         };
@@ -108,9 +111,49 @@ fn safe_name(s: &str) -> bool {
 }
 pub fn quick(prompt: &str) -> Option<Action> {
     let p = prompt.trim();
-    let lower = p.to_ascii_lowercase();
+    let p = if p
+        .get(..7)
+        .is_some_and(|x| x.eq_ignore_ascii_case("please "))
+    {
+        &p[7..]
+    } else {
+        p
+    };
+    let spoken = p.trim_end_matches(['.', '?', '!', '۔']).trim();
+    let lower = spoken.to_ascii_lowercase();
+    for start in ["highlight ", "show me ", "where is ", "find "] {
+        if lower.starts_with(start) && !lower[start.len()..].contains(" on ") {
+            let label = spoken[start.len()..]
+                .trim()
+                .trim_start_matches("the ")
+                .trim_end_matches(" button");
+            return Some(Action::Focus {
+                label: label.to_owned(),
+            });
+        }
+    }
+    for start in [
+        "take a note ",
+        "create a note saying ",
+        "make a note saying ",
+        "write a note saying ",
+    ] {
+        if lower.starts_with(start) {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            return Some(Action::Note {
+                name: format!("Note {time}.txt"),
+                text: p[start.len()..].trim().into(),
+            });
+        }
+    }
     for app in ["Notepad", "Calculator", "Settings"] {
-        if lower == format!("open {}", app.to_ascii_lowercase()) {
+        if ["open", "launch", "start"]
+            .iter()
+            .any(|verb| lower == format!("{verb} {}", app.to_ascii_lowercase()))
+        {
             return Some(Action::Launch { app: app.into() });
         }
     }
@@ -119,7 +162,7 @@ pub fn quick(prompt: &str) -> Option<Action> {
     }
     if lower.starts_with("click ") {
         return Some(Action::Click {
-            label: p[6..].into(),
+            label: spoken[6..].into(),
         });
     }
     if lower.starts_with("type ") {
@@ -189,6 +232,16 @@ mod tests {
             assert!(permissions.check(&quick(cmd).unwrap()).is_err());
         }
         assert!(permissions.check(&quick("Open Notepad").unwrap()).is_ok());
+    }
+    #[test]
+    fn spoken() {
+        assert_eq!(quick("Please open Calculator."), quick("open calculator"));
+        assert_eq!(quick("Where is the Back button?"), quick("Highlight Back"));
+        assert!(matches!(
+            quick("Take a note Call home."),
+            Some(Action::Note { .. })
+        ));
+        assert_eq!(quick("Click Back."), quick("Click Back"));
     }
     #[test]
     fn limits() {
