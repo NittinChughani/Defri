@@ -21,6 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-on-failure: true
       - run: npm run tauri -- build --bundles nsis
       - run: cargo test --locked --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
       - name: Check the Windows application
