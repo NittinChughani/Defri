@@ -45,8 +45,19 @@ impl Drop for Decoder {
 }
 impl Decoder {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_at(root, false)
+    }
+    fn load_at(root: &Path, relative: bool) -> Result<Self> {
         let dir = root.join("english");
-        let path = CString::new(dir.join("model").to_str().ok_or("Invalid model path.")?)
+        // Vosk opens model files through a narrow C API on Windows. The
+        // worker starts in the English directory so this path is ASCII even
+        // when the installation folder contains Unicode characters.
+        let model_path = if relative {
+            std::path::PathBuf::from("model")
+        } else {
+            dir.join("model")
+        };
+        let path = CString::new(model_path.to_str().ok_or("Invalid model path.")?)
             .map_err(|e| e.to_string())?;
         let bad = "English speech files unavailable. Repair Defri.";
         // ABI from vosk_api.h in the pinned 0.3.45 Windows wheel. Resolve
@@ -59,7 +70,8 @@ impl Decoder {
             .map_err(|e| format!("{bad} {e}"))?;
             macro_rules! symbol {
                 ($name:literal,$ty:ty) => {
-                    *dll.get::<$ty>($name).map_err(|_| bad)?
+                    *dll.get::<$ty>($name)
+                        .map_err(|_| format!("{bad} Missing speech engine entry point."))?
                 };
             }
             let load = symbol!(
@@ -85,7 +97,7 @@ impl Decoder {
             };
             decoder.model = load(path.as_ptr());
             if decoder.model.is_null() {
-                return Err(bad.into());
+                return Err(format!("{bad} The speech model could not be opened."));
             }
             Ok(decoder)
         }
@@ -153,6 +165,179 @@ impl Decoder {
         }
         Ok(text)
     }
+}
+// Keep the native recognizer in a dedicated process. Its working directory
+// is private, and Vosk always sees an ASCII relative model path.
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    id: u64,
+    audio: String,
+    end: bool,
+    reset: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    text: String,
+    error: Option<String>,
+}
+
+fn reply(out: &mut impl Write, result: Result<String>) -> std::io::Result<()> {
+    let message = match result {
+        Ok(text) => Reply { text, error: None },
+        Err(error) => Reply {
+            text: String::new(),
+            error: Some(error),
+        },
+    };
+    serde_json::to_writer(&mut *out, &message)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+pub fn worker() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut out = std::io::stdout().lock();
+    let root = match std::env::current_dir() {
+        Ok(dir) => dir.parent().map(Path::to_path_buf),
+        Err(_) => None,
+    };
+    let mut decoder = match root
+        .ok_or("Invalid speech directory.".into())
+        .and_then(|root| Decoder::load_at(&root, true))
+    {
+        Ok(d) => {
+            if reply(&mut out, Ok(String::new())).is_err() {
+                return;
+            }
+            d
+        }
+        Err(e) => {
+            let _ = reply(&mut out, Err(e));
+            return;
+        }
+    };
+    for line in std::io::stdin()
+        .lock()
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
+        if line.len() > 16000 {
+            break;
+        }
+        let result = (|| -> Result<String> {
+            let r: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            if r.reset {
+                decoder.reset();
+                return Ok(String::new());
+            }
+            let bytes = STANDARD.decode(r.audio).map_err(|e| e.to_string())?;
+            decoder.push(r.id, &bytes, r.end)
+        })();
+        if reply(&mut out, result).is_err() {
+            break;
+        }
+    }
+}
+pub struct Worker {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+impl Worker {
+    pub fn start(root: &Path) -> Result<Self> {
+        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .arg("--speech-worker")
+            .current_dir(root.join("english"))
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start English speech: {e}"))?;
+        let input = child.stdin.take().ok_or("Speech input unavailable.")?;
+        let output = BufReader::new(child.stdout.take().ok_or("Speech output unavailable.")?);
+        let mut worker = Self {
+            child,
+            input,
+            output,
+        };
+        worker.receive()?;
+        Ok(worker)
+    }
+    fn receive(&mut self) -> Result<String> {
+        let mut line = String::new();
+        self.output
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        let reply: Reply = serde_json::from_str(&line)
+            .map_err(|_| "English speech engine stopped. Retry or repair Defri.")?;
+        match reply.error {
+            Some(e) => Err(e),
+            None => Ok(reply.text),
+        }
+    }
+    fn send(&mut self, r: Request) -> Result<String> {
+        serde_json::to_writer(&mut self.input, &r).map_err(|e| e.to_string())?;
+        self.input
+            .write_all(b"\n")
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())?;
+        self.receive()
+    }
+    pub fn push(&mut self, id: u64, audio: String, end: bool) -> Result<String> {
+        self.send(Request {
+            id,
+            audio,
+            end,
+            reset: false,
+        })
+    }
+    pub fn reset(&mut self) {
+        let _ = self.send(Request {
+            id: 0,
+            audio: String::new(),
+            end: false,
+            reset: true,
+        });
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+// Exercise the same worker and pipe protocol used by the installed UI.
+pub fn check_installed(root: &Path, wav: &Path) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut worker = Worker::start(root)?;
+    for (index, path) in [wav.to_path_buf(), wav.with_extension("window.wav")]
+        .iter()
+        .enumerate()
+    {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let start = data
+            .windows(4)
+            .position(|v| v == b"data")
+            .ok_or("Invalid test WAV.")?
+            + 8;
+        let pcm = data.get(start..).ok_or("Invalid test WAV.")?;
+        for chunk in pcm.chunks(4096) {
+            worker.push(index as u64, STANDARD.encode(chunk), false)?;
+        }
+        let text = worker.push(index as u64, String::new(), true)?;
+        let expected = if index == 0 { "calculator" } else { "minimize" };
+        if !text.to_lowercase().contains(expected) {
+            return Err(format!("Unexpected speech result: {text}"));
+        }
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

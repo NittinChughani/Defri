@@ -21,6 +21,19 @@ foreach ($file in @("english/libvosk.dll","english/model/am/final.mdl","english/
     $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
     if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }
 }
+$env:DEFRI_TEST_WAV = Join-Path $env:RUNNER_TEMP "voice.wav"
+# The installed executable must start its real speech worker and recognize
+# audio using installed resources. Also exercise a Unicode resource path.
+function Test-InstalledSpeech([string]$runtime) {
+    $check = Start-Process -FilePath "$install/defri.exe" -ArgumentList @("--speech-check", "`"$runtime`"", "`"$env:DEFRI_TEST_WAV`"") -Wait -PassThru
+    if ($check.ExitCode -ne 0) { throw "Installed speech check failed for $runtime" }
+}
+Test-InstalledSpeech "$install/runtime"
+$unicodeRoot = Join-Path $env:RUNNER_TEMP ("Speech-" + [char]0x00E9)
+New-Item -ItemType Directory -Force -Path $unicodeRoot | Out-Null
+Copy-Item "$install/runtime/english" "$unicodeRoot/english" -Recurse
+Test-InstalledSpeech $unicodeRoot
+Write-Output "Installed speech recognized both fixtures from standard and Unicode paths."
 $process = Start-Process -FilePath "$install/defri.exe" -PassThru
 function Find-DefriElement([string]$label, [switch]$Button) {
     Write-Output "Waiting for $label" | Out-Host

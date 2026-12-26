@@ -2,8 +2,8 @@ use crate::{
     core::{quick, Action, Gate, Permissions, Result},
     desktop::{self, Target},
 };
-use crate::{model, packs, stream::Decoder};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use crate::{model, packs, stream::Worker};
+
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -15,7 +15,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 struct Session {
     gate: Gate,
     active: Mutex<Option<Target>>,
-    decoder: Mutex<Option<Decoder>>,
+    decoder: Mutex<Option<Worker>>,
     downloading: AtomicBool,
     cancel_download: AtomicBool,
     inference: Mutex<Option<tokio::task::AbortHandle>>,
@@ -123,15 +123,15 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
             state.gate.check(token)?;
         }
         if lock.is_none() {
-            *lock = Some(Decoder::load(&root(&app)?)?);
+            *lock = Some(Worker::start(&root(&app)?)?);
         }
         let Some(token) = id else {
             return Ok(String::new());
         };
         state.gate.check(token)?;
-        let data = STANDARD.decode(audio).map_err(err)?;
+
         let engine = lock.as_mut().unwrap();
-        let result = engine.push(token, &data, end);
+        let result = engine.push(token, audio, end);
         if state.gate.check(token).is_err() || result.is_err() {
             engine.reset();
         }
