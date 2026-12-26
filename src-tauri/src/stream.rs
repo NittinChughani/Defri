@@ -163,6 +163,7 @@ mod tests {
         let Some(wav) = std::env::var_os("DEFRI_TEST_WAV") else {
             return;
         };
+        let mut timings = String::new();
         let mut decoder =
             Decoder::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime")).unwrap();
         for (i, path) in [
@@ -175,16 +176,15 @@ mod tests {
             let audio = std::fs::read(path).unwrap();
             let start = audio.windows(4).position(|v| v == b"data").unwrap() + 8;
             let mut partial = false;
+            let processing = std::time::Instant::now();
             for chunk in audio[start..].chunks(4096) {
                 partial |= !decoder.push(i as u64, chunk, false).unwrap().is_empty();
             }
             let clock = std::time::Instant::now();
             let text = decoder.push(i as u64, &[], true).unwrap();
             let action = quick(&text);
-            println!(
-                "Streaming fixture {text:?} final flush + route {:?}",
-                clock.elapsed()
-            );
+            let flush = clock.elapsed();
+            timings.push_str(&format!("Synthetic {text:?}, {} ms audio, {:.1} ms processing all blocks, {:.1} ms final flush and route\n",(audio.len()-start)/32,processing.elapsed().as_secs_f64()*1000.,flush.as_secs_f64()*1000.));
             assert!(partial);
             assert_eq!(
                 action,
@@ -197,5 +197,6 @@ mod tests {
             );
             assert!(!matches!(action,Some(Action::Launch{app}) if app=="Notepad"));
         }
+        std::fs::write(Path::new(&wav).with_extension("timings.txt"), timings).unwrap();
     }
 }

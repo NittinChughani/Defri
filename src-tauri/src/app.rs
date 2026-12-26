@@ -81,7 +81,11 @@ async fn position(win: tauri::WebviewWindow, mode: String) -> Result<()> {
     win.set_size(tauri::PhysicalSize::new(w, h)).map_err(err)?;
     win.set_position(tauri::PhysicalPosition::new(x, y))
         .map_err(err)?;
-    win.show().map_err(err)
+    win.show().map_err(err)?;
+    if mode == "task" || mode == "settings" {
+        win.set_focus().map_err(err)?;
+    }
+    Ok(())
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -307,8 +311,31 @@ async fn plan(
         response.map_err(|e| e.to_string())??
     };
     action.validate()?;
+    if matches!(action, Action::Window { .. } | Action::Switch { .. }) && !allow.window {
+        return Err("Enable Window access in Settings → Access to control your active app.".into());
+    }
     allow.check(&action)?;
     let mut response = serde_json::to_value(&action).map_err(err)?;
+    if let Action::Switch { app: requested } = &action {
+        let chosen = if let Some(t) = target {
+            if t.app != *requested {
+                return Err("Detach the current window before switching apps.".into());
+            }
+            t
+        } else {
+            let mut candidates = desktop::list().into_iter().filter(|t| t.app == *requested);
+            let first = candidates
+                .next()
+                .ok_or("No matching open window. Launch the app first.")?;
+            if candidates.next().is_some() {
+                return Err("Several windows match. Attach the one you want.".into());
+            }
+            first
+        };
+        response["name"] = json!(chosen.title);
+        response["instant"] = json!(true);
+        target = Some(chosen);
+    }
     if let Action::Window { op } = &action {
         let chosen = desktop::window::resolve(*op, target, session.active.lock().unwrap().clone())?;
         response["name"] = json!(chosen.title);
@@ -388,8 +415,12 @@ pub fn run() {
                     }
                     if e.state == ShortcutState::Pressed {
                         if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
+                            if w.is_minimized().unwrap_or(false) {
+                                let _ = w.unminimize();
+                            }
+                            if !w.is_visible().unwrap_or(true) {
+                                let _ = w.show();
+                            }
 
                             let _ = w.emit("summon", ());
                         }

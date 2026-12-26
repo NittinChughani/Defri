@@ -13,6 +13,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub enum Action {
     Launch { app: String },
     Window { op: WindowOp },
+    Switch { app: String },
     Browse { url: String },
     Note { name: String, text: String },
     Inspect {},
@@ -71,7 +72,7 @@ impl Permissions {
     pub fn check(&self, action: &Action) -> Result<()> {
         let allowed = match action {
             Action::Answer { .. } => true,
-            Action::Window { .. } => self.window,
+            Action::Window { .. } | Action::Switch { .. } => self.window,
             Action::Launch { .. } => self.launch,
             Action::Browse { .. } => self.browse,
             Action::Note { .. } => self.note,
@@ -95,6 +96,10 @@ impl Action {
                 })
         };
         let valid = match self {
+            Self::Switch { app } => matches!(
+                app.as_str(),
+                "Chrome" | "Edge" | "Firefox" | "Notepad" | "Calculator"
+            ),
             Self::Launch { app } => matches!(app.as_str(), "Notepad" | "Calculator" | "Settings"),
             Self::Browse { url } => safe_site(url),
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
@@ -166,6 +171,19 @@ pub fn quick(prompt: &str) -> Option<Action> {
     for prefix in ["could you ", "can you ", "would you ", "please "] {
         if let Some(rest) = command.strip_prefix(prefix) {
             command = rest;
+        }
+    }
+    if let Some(name) = command.strip_prefix("switch to ") {
+        let app = match name {
+            "chrome" | "google chrome" => Some("Chrome"),
+            "firefox" | "mozilla firefox" => Some("Firefox"),
+            "edge" | "microsoft edge" => Some("Edge"),
+            "note pad" | "notepad" => Some("Notepad"),
+            "calculator" => Some("Calculator"),
+            _ => None,
+        };
+        if let Some(app) = app {
+            return Some(Action::Switch { app: app.into() });
         }
     }
     use WindowOp::*;
@@ -383,6 +401,12 @@ mod tests {
         assert_eq!(
             quick("open note pad"),
             Some(Action::Launch {
+                app: "Notepad".into()
+            })
+        );
+        assert_eq!(
+            quick("Switch to note pad"),
+            Some(Action::Switch {
                 app: "Notepad".into()
             })
         );

@@ -1,5 +1,5 @@
 pub mod window;
-// Only explicitly chosen top-level windows may be read or controlled.
+// Only explicitly attached windows can provide content and UI Automation controls.
 use crate::core::{save_new, Action, Gate, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -348,8 +348,26 @@ pub fn execute(
     action.validate()?;
     match action {
         Action::Answer { text } => Ok(text),
+        Action::Switch { app } => {
+            let t = target.ok_or("No target window.")?;
+            let h = HWND(t.id as _);
+            if t.app != app || identify(h).as_ref() != Some(&t) {
+                return Err("The target changed.".into());
+            }
+            if unsafe { IsIconic(h) }.as_bool() {
+                window::execute_window(crate::core::WindowOp::Restore, t.clone(), 0, gate, id)?;
+            }
+            gate.check(id)?;
+            unsafe {
+                let _ = SetForegroundWindow(t.checked()?);
+                if GetForegroundWindow() != h {
+                    return Err("Windows blocked the switch.".into());
+                }
+            }
+            Ok(format!("Switched to {app}"))
+        }
         Action::Window { op } => {
-            window::execute_window(op, target.ok_or("No active window.")?, gate, id)
+            window::execute_window(op, target.ok_or("No active window.")?, speed, gate, id)
         }
         Action::Launch { app } => {
             if app == "Settings" {

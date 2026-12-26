@@ -94,6 +94,11 @@ def build():
                         (DEST / Path(name).stem / f).write_bytes(archive.read(item))
         else:
             shutil.copyfile(source, DEST / name)
+    # The upstream GNU C++ DLL includes over 20 MiB of debug sections.
+    # Never edit the cached wheel. Run recognition tests on the staged DLL.
+    strip = shutil.which("strip")
+    if strip and "GNU" in subprocess.check_output([strip, "--version"], text=True):
+        subprocess.run([strip, "--strip-debug", DEST / "english/libstdc++-6.dll"], check=True)
     if os.name == "nt":
         redist()
     shutil.copyfile(ROOT / "docs/Runtime.txt", DEST / "Notices.txt")

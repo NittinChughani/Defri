@@ -179,17 +179,88 @@ fn navigate(op: WindowOp, t: &Target, h: HWND, gate: &Gate, id: u64) -> Result<S
         Ok("Browser shortcut sent".into())
     }
 }
-pub fn execute_window(op: WindowOp, t: Target, gate: &Gate, id: u64) -> Result<String> {
+// Only travel to a caption button that Windows can identify and hit-test.
+// Custom title bars still use the native command, never a guessed click.
+fn caption(h: HWND, op: WindowOp) -> Option<POINT> {
+    unsafe {
+        if GetForegroundWindow() != h || IsIconic(h).as_bool() {
+            return None;
+        }
+        let (index, code) = match op {
+            WindowOp::Minimize => (2, HTMINBUTTON),
+            WindowOp::Maximize if !IsZoomed(h).as_bool() => (3, HTMAXBUTTON),
+            WindowOp::Restore if IsZoomed(h).as_bool() => (3, HTMAXBUTTON),
+            WindowOp::Close => (5, HTCLOSE),
+            _ => return None,
+        };
+        let mut bar = TITLEBARINFOEX {
+            cbSize: std::mem::size_of::<TITLEBARINFOEX>() as u32,
+            ..Default::default()
+        };
+        if SendMessageTimeoutW(
+            h,
+            WM_GETTITLEBARINFOEX,
+            WPARAM(0),
+            LPARAM(&mut bar as *mut _ as isize),
+            SMTO_ABORTIFHUNG,
+            50,
+            None,
+        )
+        .0 == 0
+        {
+            return None;
+        }
+        let r = bar.rgrect[index];
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let pt = POINT {
+            x: r.left.midpoint(r.right),
+            y: r.top.midpoint(r.bottom),
+        };
+        if GetAncestor(WindowFromPoint(pt), GA_ROOT) != h {
+            return None;
+        }
+        let mut result = 0;
+        let packed = LPARAM(((pt.y as u16 as isize) << 16) | pt.x as u16 as isize);
+        if SendMessageTimeoutW(
+            h,
+            WM_NCHITTEST,
+            WPARAM(0),
+            packed,
+            SMTO_ABORTIFHUNG,
+            50,
+            Some(&mut result),
+        )
+        .0 == 0
+            || result != code as usize
+        {
+            return None;
+        }
+        Some(pt)
+    }
+}
+pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64) -> Result<String> {
     use WindowOp::*;
     let h = check(&t)?;
     gate.check(id)?;
     unsafe {
-        if IsIconic(h).as_bool() && op != Restore {
+        let was_minimized = IsIconic(h).as_bool();
+        if was_minimized && op != Restore {
             return Err("Window already minimized.".into());
         }
         if op.navigation() {
             return navigate(op, &t, h, gate, id);
         }
+        if speed > 0 {
+            if let Some(pt) = caption(h, op) {
+                glide(h, pt, speed, gate, id)?;
+                if check(&t)? != h || caption(h, op) != Some(pt) {
+                    return Err("Window moved. Action cancelled.".into());
+                }
+            }
+        }
+        gate.check(id)?;
         if op == Close {
             PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| e.to_string())?;
             return Ok("Close requested. Check the app for unsaved work.".into());
@@ -226,10 +297,11 @@ pub fn execute_window(op: WindowOp, t: Target, gate: &Gate, id: u64) -> Result<S
             if op == Maximize && maximized {
                 return Ok("Window maximized".into());
             }
+            if op == Restore && !minimized && (!maximized || was_minimized) {
+                *MINIMIZED.lock().unwrap() = None;
+                return Ok("Window restored".into());
+            }
             if !minimized && !maximized {
-                if op == Restore {
-                    return Ok("Window restored".into());
-                }
                 if matches!(op, Left | Right | Center) {
                     let mut info = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -289,6 +361,13 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
     unsafe {
         let mut previous = POINT::default();
         GetCursorPos(&mut previous).map_err(|e| e.to_string())?;
+        if speed == 0 {
+            gate.check(id)?;
+            if GetForegroundWindow() != h {
+                return Err("Window changed.".into());
+            }
+            return SetCursorPos(point.x, point.y).map_err(|e| e.to_string());
+        }
         let start = previous;
         let mut input = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -313,7 +392,7 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
                 || GetForegroundWindow() != h
                 || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
             {
-                return Err("You took control. Click cancelled.".into());
+                return Err("You took control. Action cancelled.".into());
             }
             if previous == point {
                 return Ok(());
@@ -328,5 +407,81 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
             SetCursorPos(previous.x, previous.y).map_err(|e| e.to_string())?;
             std::thread::sleep(Duration::from_millis(9));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    // The worker owns a real, disposable top-level window. The test never
+    // touches any pre-existing app on the machine.
+    #[test]
+    fn window_worker() {
+        let Ok(title) = std::env::var("DEFRI_WINDOW_TEST") else {
+            return;
+        };
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("STATIC"),
+                &HSTRING::from(title),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                120,
+                140,
+                540,
+                330,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let clock = std::time::Instant::now();
+            while clock.elapsed() < Duration::from_secs(15) && IsWindow(Some(h)).as_bool() {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+    #[test]
+    fn native_window_round_trip() {
+        if std::env::var_os("DEFRI_TEST_WAV").is_none() {
+            return;
+        }
+        let title = format!("Defri native window test {}", std::process::id());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "desktop::window::tests::window_worker"])
+            .env("DEFRI_WINDOW_TEST", &title)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let target = (0..150)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(40));
+                let h = unsafe { FindWindowW(w!("STATIC"), &HSTRING::from(&title)) }.ok()?;
+                identify_window(h).filter(|t| t.pid == pid)
+            })
+            .expect("test window");
+        let gate = Gate::default();
+        let id = gate.start();
+        let mut wrong = target.clone();
+        wrong.pid = 0;
+        assert!(execute_window(WindowOp::Minimize, wrong, 0, &gate, id).is_err());
+        for op in [
+            WindowOp::Minimize,
+            WindowOp::Restore,
+            WindowOp::Maximize,
+            WindowOp::Restore,
+        ] {
+            execute_window(op, target.clone(), 0, &gate, id).unwrap();
+        }
+        gate.start();
+        assert!(execute_window(WindowOp::Close, target, 0, &gate, id).is_err());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

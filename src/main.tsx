@@ -47,6 +47,7 @@ type Hardware = {
 };
 const titles = {
   window: "Window control",
+  switch: "Switch to app",
   launch: "Launch app",
   browse: "Open website",
   type: "Type in blank Notepad",
@@ -110,6 +111,7 @@ const commands = [
   ["Arrange windows", "Snap left"],
   ["Scroll a page", "Scroll down"],
   ["Switch browser tabs", "Next tab"],
+  ["Switch to an open app", "Switch to Chrome"],
   ["Write a note", "Take a note Call home tomorrow."],
   ["Visit a website", "Open https://github.com/NittinChughani/Defri"],
   ["See available controls", "Inspect window"],
@@ -163,13 +165,15 @@ function Wave({ active = false }: { active?: boolean }) {
 function App() {
   const [prefs, set] = useState<typeof defaults>(() => {
     try {
+      const stored = JSON.parse(localStorage.getItem("defri2") || "null");
+      if (!stored) return defaults;
       return {
         ...defaults,
-        ...JSON.parse(localStorage.getItem("defri2") || "{}"),
-        // Earlier versions only granted access to manually selected windows.
-        instant:
-          JSON.parse(localStorage.getItem("defri2") || "null")?.instant ??
-          !localStorage.getItem("defri2"),
+        ...stored,
+        allow: { ...defaults.allow, ...stored.allow },
+        // Previously granted access was limited to manually attached windows.
+        window: stored.instant === undefined ? false : stored.window,
+        instant: stored.instant ?? true,
       };
     } catch {
       return defaults;
@@ -463,10 +467,14 @@ function App() {
         void done("Guidance", action.text!, now, true);
         return;
       }
-      if (action.kind === "window" && action.instant && prefs.instant) {
+      if (
+        (action.kind === "window" || action.kind === "switch") &&
+        action.instant &&
+        prefs.instant
+      ) {
         const detail = await invoke<string>("approve", {
           id: token,
-          speed: prefs.speed,
+          speed: prefs.motion ? prefs.speed : 0,
         });
         if (now !== seq.current) return;
         history((h) =>
@@ -504,7 +512,7 @@ function App() {
     try {
       const detail = await invoke<string>("approve", {
         id: id.current,
-        speed: prefs.speed,
+        speed: prefs.motion ? prefs.speed : 0,
       });
       void done(titles[plan.kind], detail, now);
     } catch (e) {
@@ -515,6 +523,14 @@ function App() {
     if (!prefs.mic) {
       settings();
       warn("Enable the microphone to speak to Defri.");
+      return;
+    }
+    if (prefs.language !== "en" && packs[0] === false) {
+      settings();
+      tabTo("Voice");
+      warn(
+        "Choose English for live commands or add multilingual speech in Downloads.",
+      );
       return;
     }
     if (!again) stopLoop();
@@ -752,7 +768,7 @@ function App() {
         )}
         {row(
           "Window access",
-          "Control the active app or attach a window.",
+          "Allow instant window controls and snapshots you select.",
           sw("window", "Window access"),
         )}
         {row(
@@ -1376,7 +1392,26 @@ function App() {
           <>
             <b className="actionTitle">
               <ShieldCheck />
-              {plan.op ? "Window · " + plan.op : titles[plan.kind]}
+              {plan.op
+                ? (
+                    {
+                      close: "Close window",
+                      minimize: "Minimize window",
+                      maximize: "Maximize window",
+                      restore: "Restore window",
+                      left: "Snap left",
+                      right: "Snap right",
+                      center: "Center window",
+                      up: "Scroll up",
+                      down: "Scroll down",
+                      back: "Go back",
+                      forward: "Go forward",
+                      nexttab: "Next tab",
+                      previoustab: "Previous tab",
+                      newtab: "New tab",
+                    } as Record<string, string>
+                  )[plan.op]
+                : titles[plan.kind]}
             </b>
             <div className="detail" dir="auto">
               {[plan.app, plan.name, plan.url, plan.label, plan.text]
@@ -1456,7 +1491,15 @@ function App() {
             <p role="alert">{status}</p>
             {draft && <small dir="auto">Heard “{draft}”</small>}
             <div className="buttons">
-              <button onClick={settings}>Settings</button>
+              <button
+                onClick={() => {
+                  settings();
+                  if (status.includes("Downloads")) tabTo("Downloads");
+                  else if (status.includes("Window access")) tabTo("Access");
+                }}
+              >
+                Settings
+              </button>
               <button className="primary" onClick={() => input(draft)}>
                 Edit request
               </button>
