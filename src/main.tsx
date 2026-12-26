@@ -3,46 +3,40 @@ import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  House,
-  History,
-  Layers,
-  ShieldCheck,
-  Settings2,
-  PanelLeft,
-  PanelTop,
-  Monitor,
   ArrowUp,
-  ChevronRight,
-  ArrowUpRight,
-  Check,
-  FilePenLine,
-  Globe,
-  Calculator,
-  MousePointer2,
-  Scan,
+  ArrowRight,
+  ArrowLeft,
+  Mic,
+  MicOff,
   Keyboard,
+  Settings2,
+  Monitor,
   X,
+  Check,
+  ShieldCheck,
+  Power,
+  AudioLines,
+  Pause,
+  History,
   RefreshCw,
+  Eye,
+  ChevronRight,
+  Command,
+  LoaderCircle,
   BookOpen,
   Square,
   Sun,
   Moon,
-  Command,
-  Cpu,
-  AppWindow,
-  Info,
-  Minimize2,
-  Maximize2,
-  LoaderCircle,
+  StopCircle,
   Trash2,
-  TriangleAlert,
+  LockKeyhole,
   FolderOpen,
-  CheckCircle2,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "./style.css";
 import Silk from "./Silk";
-const desktop = isTauri();
+import { microphone, record, release, type Recorder } from "./audio";
+const native = isTauri();
 type Target = { id: number; pid: number; app: string; title: string };
 type Hardware = {
   cpu: string;
@@ -51,1043 +45,1285 @@ type Hardware = {
   threads: number;
   keys: boolean[];
 };
+const titles = {
+  launch: "Launch app",
+  browse: "Open website",
+  type: "Type in blank Notepad",
+  note: "Create a new note",
+  inspect: "Inspect controls",
+  focus: "Highlight control",
+  click: "Click control",
+  answer: "Guidance",
+};
 type Plan = {
-  kind: "launch" | "browse" | "type" | "note" | "inspect" | "click" | "answer";
+  kind: keyof typeof titles;
   text?: string;
   url?: string;
   label?: string;
   name?: string;
   app?: string;
 };
-type Entry = { title: string; detail: string; date: number };
-const pages = {
-  Home: House,
-  Sessions: History,
-  Commands: Command,
-  Models: Layers,
-  Permissions: ShieldCheck,
-  Settings: Settings2,
+type Screen =
+  | "setup"
+  | "settings"
+  | "idle"
+  | "listen"
+  | "waiting"
+  | "review"
+  | "result"
+  | "type"
+  | "window"
+  | "history"
+  | "commands"
+  | "error";
+type Entry = { title: string; detail: string; time: number };
+const defaults = {
+  ready: false,
+  mic: false,
+  window: false,
+  voice: true,
+  language: "en",
+  rate: 0,
+  light: false,
+  motion: true,
+  guide: false,
+  hold: false,
+  allow: {
+    inspect: true,
+    launch: true,
+    browse: true,
+    click: true,
+    note: true,
+    type: true,
+  },
 };
-type Page = keyof typeof pages;
-const examples = [
-  {
-    icon: FilePenLine,
-    title: "Create a note",
-    cmd: "Note Introduction.txt: Defri helps you work across apps.",
-    color: "sky",
-  },
-  {
-    icon: Globe,
-    title: "Open a website",
-    cmd: "Open https://github.com/NittinChughani/Defri",
-    color: "purple",
-  },
-  {
-    icon: Calculator,
-    title: "Launch Calculator",
-    cmd: "Open Calculator",
-    color: "orange",
-  },
-  {
-    icon: Scan,
-    title: "Find window controls",
-    cmd: "Inspect window",
-    color: "mint",
-  },
-  { icon: PanelTop, title: "Open Notepad", cmd: "Open Notepad", color: "sky" },
-  {
-    icon: Settings2,
-    title: "Windows Settings",
-    cmd: "Open Settings",
-    color: "purple",
-  },
-  {
-    icon: Keyboard,
-    title: "Type in blank Notepad",
-    cmd: "Type Hello from Defri",
-    color: "mint",
-  },
-  {
-    icon: MousePointer2,
-    title: "Click a visible control",
-    cmd: "Click Back",
-    color: "orange",
-  },
+const commands = [
+  ["Launch an app", "Open Calculator"],
+  ["Write a note", "Take a note Call home tomorrow."],
+  ["Visit a website", "Open https://github.com/NittinChughani/Defri"],
+  ["See available controls", "Inspect window"],
+  ["Highlight a button", "Highlight Back"],
+  ["Use a control", "Click Back"],
+  ["Dictate in blank Notepad", "Type Hello from Defri"],
 ];
-const logo = <img src="/touch.png" alt="" draggable={false} />;
-const titles = {
-  browse: "Open website",
-  launch: "Launch app",
-  type: "Type in Notepad",
-  note: "Save a new note",
-  inspect: "Read visible controls",
-  click: "Click control",
-  answer: "Guidance",
-};
-function pref<T>(key: string, initial: T) {
-  const [value, set] = useState<T>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(key) ?? "null") ?? initial;
-    } catch {
-      return initial;
-    }
-  });
-  useEffect(() => {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch {}
-  }, [value]);
-  return [value, set] as const;
-}
-function Switch({
+const icon = <img className="logo" src="/touch.png" alt="" draggable={false} />;
+function Toggle({
   value,
-  label,
   onChange,
+  label,
+  disabled = false,
 }: {
   value: boolean;
-  label: string;
   onChange: (v: boolean) => void;
+  label: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       role="switch"
       aria-checked={value}
       aria-label={label}
-      className="switch"
+      disabled={disabled}
       onClick={() => onChange(!value)}
     >
       <i />
     </button>
   );
 }
+function Wave({ active = false }: { active?: boolean }) {
+  return (
+    <div aria-hidden className={"bars " + (active ? "active" : "")}>
+      {Array.from({ length: 19 }, (_, i) => (
+        <i
+          key={i}
+          style={
+            {
+              "--n": i,
+              "--h":
+                (Math.sin(i * 2.78) ** 2 * 0.74 + 0.26) *
+                Math.sin(((i + 1) * Math.PI) / 20),
+            } as React.CSSProperties
+          }
+        />
+      ))}
+    </div>
+  );
+}
 function App() {
-  const [page, setPage] = useState<Page>("Home"),
-    [mini, setMini] = useState(false),
-    [thin, setThin] = pref("thin", false);
-  const [theme, setTheme] = pref("theme", "dark"),
-    [motion, setMotion] = pref("motion", true),
-    [setup, setSetup] = pref("setup", false);
-  const [model, setModel] = pref("model", ""),
-    [options, setOptions] = useState<string[]>([]),
-    [status, setStatus] = useState(""),
-    [hw, setHW] = useState<Hardware>();
-  const [allow, setAllow] = pref("allow", {
-    launch: true,
-    browse: true,
-    note: true,
-    inspect: true,
-    click: true,
-    type: true,
-    answer: true,
+  const [prefs, set] = useState<typeof defaults>(() => {
+    try {
+      return {
+        ...defaults,
+        ...JSON.parse(localStorage.getItem("defri2") || "{}"),
+      };
+    } catch {
+      return defaults;
+    }
   });
-  const [target, attach] = useState<Target>(),
-    [image, setImage] = useState(false),
-    [targets, setTargets] = useState<Target[]>([]);
-  const [finding, setFinding] = useState(false);
-  const [snapshot, setSnapshot] = useState(false);
-  const [modal, show] = useState<"" | "connect" | "welcome" | "keys">(""),
-    dialog = useRef<HTMLDialogElement>(null);
-  const [guide, setGuide] = useState(false),
-    [draft, setDraft] = useState(""),
-    input = useRef<HTMLTextAreaElement>(null);
-  const [busy, setBusy] = useState(""),
-    [plan, review] = useState<Plan>(),
-    [error, fail] = useState(""),
+  const patch = (v: Partial<typeof defaults>) =>
+    set((prev) => ({ ...prev, ...v }));
+  const [screen, view] = useState<Screen>(prefs.ready ? "idle" : "setup");
+  const [tab, tabTo] = useState("Voice"),
+    [hw, hardware] = useState<Hardware>();
+  const [granting, ask] = useState(false),
+    [warning, warn] = useState("");
+  const [draft, write] = useState(""),
+    [status, say] = useState(""),
+    [plan, propose] = useState<Plan>(),
     [result, display] = useState<Entry>(),
-    [history, log] = useState<Entry[]>([]);
-  const serial = useRef(0),
-    token = useRef(0),
-    compact = useRef(false);
-  const locked = !!(plan || busy);
-  async function refresh() {
-    if (!desktop) {
-      setStatus("Model discovery requires the Windows app.");
-      return;
-    }
-    setStatus("Checking Ollama…");
-    try {
-      const list = await invoke<string[]>("models");
-      setOptions(list);
-      setStatus(
-        list.length
-          ? "Installed on this PC"
-          : "No local models found. Add a model in Ollama.",
-      );
-    } catch (e) {
-      setStatus(String(e));
-      setOptions([]);
-    }
+    [entries, history] = useState<Entry[]>([]);
+  const [talking, speaking] = useState(false),
+    [loop, repeat] = useState(false);
+  const [targets, list] = useState<Target[]>([]),
+    [target, attach] = useState<Target>(),
+    [finding, find] = useState(false);
+  const [image, snapshot] = useState(false),
+    [watch, observe] = useState(false),
+    [changes, changed] = useState(0);
+  const selected = useRef<{ window: Target; expires: number } | null>(null);
+  const [area, crop] = useState("whole");
+  const [picture, include] = useState(false),
+    [track, follow] = useState(false);
+  const seq = useRef(0),
+    id = useRef(0),
+    rec = useRef<Recorder | null>(null),
+    keys = useRef(false),
+    root = useRef<HTMLDivElement>(null),
+    queue = useRef(Promise.resolve());
+  const text = useRef<HTMLTextAreaElement>(null),
+    looping = useRef(false);
+  const mode =
+    screen === "setup" || screen === "settings"
+      ? screen
+      : screen === "idle"
+        ? "bar"
+        : screen === "listen" || screen === "waiting"
+          ? "listen"
+          : screen === "window" || screen === "commands" || screen === "history"
+            ? "tools"
+            : "task";
+  const tools = mode === "tools" || mode === "task";
+  const summon = useRef(() => {}),
+    up = useRef(() => {}),
+    panic = useRef(() => {});
+  function stopLoop() {
+    repeat(false);
+    looping.current = false;
   }
-  function focus() {
-    requestAnimationFrame(() => input.current?.focus());
-  }
-  function go(next: Page) {
-    if (locked) return;
-    fail("");
-    setPage(next);
-  }
-  function choose(cmd: string) {
-    go("Home");
-    setGuide(false);
-    display(undefined);
-    setDraft(cmd);
-    focus();
-  }
-  function detach() {
-    setTargets([]);
-    setSnapshot(false);
+  function off() {
+    selected.current = null;
     attach(undefined);
-    setImage(false);
+    snapshot(false);
+    observe(false);
+    changed(0);
   }
-  function reset() {
-    review(undefined);
-    setBusy("");
-    display(undefined);
-    fail("");
+  function invalidate() {
+    seq.current++;
+    rec.current?.cancel();
+    rec.current = null;
+    keys.current = false;
+    speaking(false);
+    propose(undefined);
+    say("");
+    warn("");
+    if (native) void invoke("stop").catch(() => {});
   }
-  function halt(native = true) {
-    serial.current++;
-    if (native && desktop) void invoke("stop");
-    reset();
-    fail("Stopped. Actions already sent may have taken effect.");
-    detach();
+  function cancel() {
+    invalidate();
+    off();
+    stopLoop();
+    write("");
+    view(prefs.ready ? "idle" : "setup");
   }
-  async function toggle() {
-    const next = !compact.current;
+  function error(message: unknown) {
+    invalidate();
+    stopLoop();
+    off();
+    say(String(message));
+    view("error");
+  }
+  function settings() {
+    invalidate();
+    stopLoop();
+    off();
+    tabTo("Voice");
+    view("settings");
+  }
+  function back() {
+    warn("");
+    view(prefs.ready ? "idle" : "setup");
+  }
+  function input(value = "") {
+    invalidate();
+    stopLoop();
+    write(value);
+    view("type");
+  }
+  function start() {
+    patch({ ready: true });
+    warn("");
+    view("idle");
+  }
+  async function permission() {
+    if (granting) return;
+    ask(true);
+    warn("");
+    const now = seq.current;
     try {
-      if (desktop) await invoke("compact", { enable: next });
-      compact.current = next;
-      setMini(next);
-      setPage("Home");
-      focus();
-    } catch (e) {
-      fail(String(e));
+      if (!native) throw Error();
+      const s = await microphone();
+      release(s);
+      if (now === seq.current) patch({ mic: true });
+    } catch {
+      if (now === seq.current) {
+        patch({ mic: false });
+        warn(
+          native
+            ? "Microphone unavailable. Allow desktop microphone access in Windows and try again."
+            : "Microphone access is available in the Windows app.",
+        );
+      }
+    } finally {
+      ask(false);
     }
   }
   useEffect(() => {
-    if (!desktop) return;
+    try {
+      localStorage.setItem("defri2", JSON.stringify(prefs));
+    } catch {}
+  }, [prefs]);
+  useEffect(() => {
+    if (!native) return;
     void invoke<Hardware>("hardware")
-      .then(setHW)
-      .catch((e) => fail(String(e)));
+      .then(hardware)
+      .catch((e) => warn(String(e)));
     const hooks = [
-      listen("summon", () => {
-        if (dialog.current?.open) return;
-        if (!compact.current) void toggle();
-        else focus();
-      }),
-      listen("halt", () => halt(false)),
+      listen("summon", () => summon.current()),
+      listen("release", () => up.current()),
+      listen("halt", () => panic.current()),
     ];
     return () => hooks.forEach((p) => void p.then((f) => f()));
   }, []);
   useEffect(() => {
-    if (page === "Models") void refresh();
-  }, [page]);
+    if (!native) return;
+    queue.current = queue.current
+      .then(async () => {
+        await invoke("position", { mode });
+      })
+      .catch((e) => warn(String(e)));
+  }, [mode]);
   useEffect(() => {
-    if (modal) {
-      dialog.current?.showModal();
-    } else {
-      dialog.current?.close();
-      setTargets([]);
-    }
-  }, [modal]);
+    if (screen === "type") text.current?.focus();
+  }, [screen]);
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (modal) return;
-      if (e.key === "Escape") {
-        if (locked) halt();
-        else if (result || error) reset();
-        else if (mini) void toggle();
-      }
-      if (
-        e.ctrlKey &&
-        e.key === "Enter" &&
-        !locked &&
-        !result &&
-        page === "Home"
-      ) {
-        e.preventDefault();
-        void send();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  });
-  async function connect() {
-    if (!allow.inspect) {
-      fail("Enable window access in Permissions first.");
-      return;
-    }
-    setTargets([]);
-    setFinding(desktop);
-    setSnapshot(false);
-    show("connect");
-    if (desktop)
-      try {
-        setTargets(await invoke<Target[]>("windows"));
-      } catch (e) {
-        show("");
-        fail(String(e));
-      } finally {
-        setFinding(false);
-      }
-  }
-  function done(title: string, detail: string) {
-    const item = { title, detail, date: Date.now() };
-    log((h) => [item, ...h].slice(0, 25));
-    display(item);
-    review(undefined);
-    setDraft("");
-    setBusy("");
-    detach();
-  }
-  async function send() {
-    if (locked || !draft.trim()) return;
-    fail("");
-    if (!desktop) {
-      fail(
-        "This is an interface preview. Run Defri on Windows for desktop actions.",
-      );
-      return;
-    }
-    const current = ++serial.current;
-    try {
-      setBusy("Preparing your request");
-      const id = await invoke<number>("begin");
-      if (current !== serial.current) return;
-      token.current = id;
-      const action = await invoke<Plan>("plan", {
-        id,
-        prompt: draft.trim(),
-        allow,
-        model,
-        target: target ?? null,
-        image,
-        guide,
-      });
-      if (current !== serial.current) return;
-      if (!allow[action.kind])
-        throw Error("This action is disabled in Permissions.");
-      if (action.kind === "answer") {
-        done("Guidance", action.text!);
+    if (!watch || !target || !native) return;
+    let live = true,
+      last = "",
+      pending = false;
+    const until = selected.current?.expires ?? 0;
+    async function sample() {
+      if (pending || !live) return;
+      if (Date.now() >= until) {
+        cancel();
         return;
       }
-      review(action);
-      setBusy("");
-    } catch (e) {
-      if (current === serial.current) {
-        setBusy("");
-        detach();
-        fail(String(e));
+      pending = true;
+      try {
+        const mark = await invoke<string>("sample", { target, area });
+        if (live && last && last !== mark) changed((n) => n + 1);
+        last = mark;
+      } catch {
+        if (live) cancel();
+      } finally {
+        pending = false;
       }
+    }
+    void sample();
+    const timer = setInterval(sample, 2000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [watch, target, area]);
+  function next(now: number) {
+    if (looping.current && now === seq.current)
+      window.setTimeout(() => {
+        if (looping.current && now === seq.current) void listenNow(false, true);
+      }, 700);
+  }
+  async function done(
+    title: string,
+    detail: string,
+    now: number,
+    answer = false,
+  ) {
+    if (seq.current !== now) return;
+    const item = { title, detail, time: Date.now() };
+    history((h) => [item, ...h].slice(0, 25));
+    display(item);
+    if (!watch) off();
+    write("");
+    view("result");
+    if (prefs.voice && native) {
+      speaking(true);
+      try {
+        await invoke("speech", {
+          id: id.current,
+          text: answer ? detail : title + " request finished.",
+          rate: prefs.rate,
+        });
+      } catch {
+        if (now === seq.current)
+          warn("Voice output unavailable. Check your audio device.");
+      }
+      if (now !== seq.current) return;
+      speaking(false);
+    }
+    next(now);
+  }
+  async function submit(value: string, expected?: number) {
+    if (!value.trim() || (expected !== undefined && seq.current !== expected))
+      return;
+    if (!native) {
+      error("Desktop actions are available in the Windows app.");
+      return;
+    }
+    invalidate();
+    const now = seq.current;
+    write(value);
+    say(prefs.guide ? "Looking for an answer" : "Working on it");
+    view("waiting");
+    try {
+      const token = await invoke<number>("begin");
+      if (now !== seq.current) return;
+      id.current = token;
+      // A hands-free callback can outlive the original attachment.
+      if (selected.current && Date.now() >= selected.current.expires) {
+        cancel();
+        return;
+      }
+      const action = await invoke<Plan>("plan", {
+        id: token,
+        prompt: value.trim(),
+        guide: prefs.guide,
+        allow: { ...prefs.allow, inspect: prefs.window },
+        target: selected.current?.window ?? null,
+        area,
+        image: !!selected.current && image,
+      });
+      if (now !== seq.current) return;
+      if (action.kind === "answer") {
+        void done("Guidance", action.text!, now, true);
+        return;
+      }
+      stopLoop();
+      propose(action);
+      view("review");
+    } catch (e) {
+      if (now === seq.current) error(e);
     }
   }
   async function approve() {
-    if (!plan || busy) return;
-    const current = serial.current;
-    setBusy(plan.kind === "note" ? "Choose a destination" : "Working");
+    if (!plan) return;
+    const now = seq.current;
+    view("waiting");
+    say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string>("approve", { id: token.current });
-      if (current === serial.current) done(titles[plan.kind], detail);
+      const detail = await invoke<string>("approve", { id: id.current });
+      void done(titles[plan.kind], detail, now);
     } catch (e) {
-      if (current === serial.current) {
-        reset();
-        fail(String(e));
-        detach();
-      }
+      if (now === seq.current) error(e);
     }
   }
-  const gb = (n: number) => (n / 1073741824).toFixed(1) + " GB";
-  const home = (
-    <div className={plan || result ? "home focused" : "home"}>
-      {!mini && (
-        <div className="hero">
-          <Silk motion={motion} />
-          <div className="symbol">{logo}</div>
-          <h1>What can I do for you?</h1>
-          <p>Give Defri a task or ask for guidance.</p>
+  async function listenNow(hold = false, again = false) {
+    if (!prefs.mic) {
+      settings();
+      warn("Enable the microphone to speak to Defri.");
+      return;
+    }
+    if (!again) stopLoop();
+    invalidate();
+    keys.current = hold;
+    const now = seq.current;
+    view("listen");
+    write("");
+    say("Listening");
+    let partial = false,
+      complete = false;
+    try {
+      const token = await invoke<number>("begin");
+      if (now !== seq.current) return;
+      id.current = token;
+      if (hold && !keys.current) {
+        cancel();
+        return;
+      }
+      rec.current = record({
+        meter: (v) => root.current?.style.setProperty("--level", String(v)),
+        partial: async (audio) => {
+          if (partial || now !== seq.current || complete) return;
+          partial = true;
+          try {
+            const caption = await invoke<string>("transcribe", {
+              id: token,
+              audio,
+              language: prefs.language,
+            });
+            if (!complete && now === seq.current) write(caption);
+          } catch {
+          } finally {
+            partial = false;
+          }
+        },
+        done: async (audio) => {
+          if (now !== seq.current) return;
+          complete = true;
+          rec.current = null;
+          keys.current = false;
+          say("Transcribing");
+          view("waiting");
+          try {
+            const phrase = await invoke<string>("transcribe", {
+              id: token,
+              audio,
+              language: prefs.language,
+            });
+            if (now !== seq.current) return;
+            if (
+              /^(cancel|stop|never mind|nevermind)[.!]?$/i.test(phrase.trim())
+            ) {
+              cancel();
+              return;
+            }
+            await submit(phrase, now);
+          } catch (e) {
+            if (now === seq.current) error(e);
+          }
+        },
+        error: (message) => {
+          if (now === seq.current) error(message);
+        },
+      });
+    } catch (e) {
+      if (now === seq.current) error(e);
+    }
+  }
+  summon.current = () => {
+    if (!prefs.ready || screen === "settings" || screen === "window") return;
+    if (screen === "listen") {
+      if (!keys.current) rec.current?.stop();
+      return;
+    }
+    if (!prefs.mic) input(draft);
+    else void listenNow(prefs.hold);
+  };
+  up.current = () => {
+    if (keys.current) {
+      keys.current = false;
+      rec.current?.stop();
+    }
+  };
+  panic.current = () => cancel();
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && screen !== "setup") {
+        e.preventDefault();
+        cancel();
+      }
+      if (
+        e.ctrlKey &&
+        e.key.toLowerCase() === "k" &&
+        prefs.ready &&
+        screen === "idle"
+      ) {
+        e.preventDefault();
+        input();
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+  async function pick() {
+    if (!prefs.window) {
+      settings();
+      tabTo("Access");
+      warn("Enable window access to choose a window.");
+      return;
+    }
+    off();
+    include(false);
+    follow(false);
+    crop("whole");
+    view("window");
+    list([]);
+    find(true);
+    try {
+      if (native) list(await invoke<Target[]>("windows"));
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      find(false);
+    }
+  }
+  const exit = () => {
+    invalidate();
+    if (native) void invoke("quit");
+    else {
+      patch({ ready: false });
+      view("setup");
+    }
+  };
+  const intro = screen === "setup";
+  function row(title: string, detail: string, control: React.ReactNode) {
+    return (
+      <div className="row">
+        <div>
+          <b>{title}</b>
+          {detail && <small>{detail}</small>}
         </div>
-      )}
-      <div className="work">
-        {busy ? (
-          <div className="card progress" role="status">
-            <LoaderCircle className="spin" />
-            <strong>{busy}…</strong>
-            <button onClick={() => halt()}>
-              <Square size={13} /> Stop
-            </button>
-          </div>
-        ) : plan ? (
-          <div className="card review" aria-live="polite">
-            <h3>
-              <ShieldCheck />
-              Review action
-            </h3>
-            <strong>{titles[plan.kind]}</strong>
-            <div className="detail">
-              {[plan.app, plan.url, plan.label, plan.name, plan.text]
-                .filter(Boolean)
-                .join("\n")}
-            </div>
-            {target && (
-              <small>
-                {target.app} · {target.title}
-              </small>
-            )}
-            {plan.kind === "click" && (
-              <p>
-                Clicking can submit forms, send data or change settings. Verify
-                this control first.
-              </p>
-            )}
-            {plan.kind === "note" && (
-              <p>
-                Defri will create a new text file, verify it and open it in
-                Notepad.
-              </p>
-            )}
-            <div className="row">
-              <button
-                onClick={() => {
-                  serial.current++;
-                  void invoke("stop");
-                  reset();
-                  focus();
-                }}
-              >
-                Edit
-              </button>
-              <button className="primary" onClick={approve}>
-                {plan.kind === "note" ? (
-                  <>
-                    <FolderOpen /> Choose folder & save
-                  </>
-                ) : (
-                  "Approve once"
-                )}
-              </button>
-            </div>
-          </div>
-        ) : result ? (
-          <div className="card review" aria-live="polite">
-            <h3>
-              <CheckCircle2 />
-              {result.title}
-            </h3>
-            <div className="detail">{result.detail}</div>
-            <button
-              onClick={() => {
-                reset();
-                focus();
-              }}
-            >
-              New task
-            </button>
-          </div>
-        ) : (
-          <>
-            <div className="composer">
-              {target && (
-                <div className="connection">
-                  <AppWindow />
-                  <span>
-                    {target.title} ·{" "}
-                    {image ? "Image and labels" : "Labels only"}
-                  </span>
-                  <button aria-label="Detach window" onClick={detach}>
-                    <X />
-                  </button>
-                </div>
-              )}
-              <textarea
-                ref={input}
-                aria-label="Task"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                maxLength={6000}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.ctrlKey &&
-                    !e.nativeEvent.isComposing
-                  ) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-                placeholder={
-                  guide ? "What would you like to learn?" : "Describe a task…"
-                }
-              />
-              <div className="tools">
-                <div className="seg">
-                  <button aria-pressed={!guide} onClick={() => setGuide(false)}>
-                    <MousePointer2 />
-                    Control
-                  </button>
-                  <button aria-pressed={guide} onClick={() => setGuide(true)}>
-                    <BookOpen />
-                    Guide
-                  </button>
-                </div>
-                <button
-                  className="attach"
-                  title="Attach window"
-                  aria-label="Attach window"
-                  onClick={connect}
-                >
-                  <Monitor />
-                  <span>{target ? "Change window" : "Attach window"}</span>
-                </button>
-                <button
-                  className="send"
-                  aria-label="Submit task"
-                  disabled={!draft.trim()}
-                  onClick={send}
-                >
-                  <ArrowUp />
-                </button>
-              </div>
-            </div>
-            {target && (
-              <small className="hint">
-                Your next model request includes this window’s{" "}
-                {image ? "image and controls" : "control labels"}. Avoid private
-                content.
-              </small>
-            )}
-            {guide && !model && (
-              <button
-                className="hint"
-                onClick={() => {
-                  if (mini) void toggle().then(() => setPage("Models"));
-                  else go("Models");
-                }}
-              >
-                Select a local model to use Guide <ChevronRight />
-              </button>
-            )}
-          </>
-        )}
-        {error && (
-          <div className="error" role="alert">
-            <TriangleAlert />
-            {error}
-            <button aria-label="Dismiss" onClick={() => fail("")}>
-              <X />
-            </button>
-          </div>
-        )}
-        {!locked && !result && !mini && (
-          <div className="quick">
-            <div className="line">
-              <h3>Quick commands</h3>
-              <button onClick={() => go("Commands")}>
-                View all <ChevronRight />
-              </button>
-            </div>
-            <div className="examples">
-              {examples.slice(0, 4).map(({ icon: Icon, title, cmd, color }) => (
-                <button
-                  key={title}
-                  aria-label={title}
-                  onClick={() => choose(cmd)}
-                >
-                  <Icon className={color} />
-                  {title}
-                  <ArrowUpRight />
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        {control}
       </div>
+    );
+  }
+  const sw = (
+    key: "window" | "mic" | "voice" | "motion" | "guide" | "hold",
+    label: string,
+  ) => (
+    <Toggle
+      label={label}
+      value={prefs[key]}
+      onChange={(v) => {
+        if (key === "mic" && v) void permission();
+        else {
+          patch({ [key]: v });
+          if (key === "window" && !v) off();
+        }
+      }}
+      disabled={granting}
+    />
+  );
+  const gear = (
+    <button
+      title="Settings"
+      aria-label="Settings"
+      onClick={settings}
+      disabled={granting}
+    >
+      <Settings2 />
+    </button>
+  );
+  const close = (
+    <button title="Close" aria-label="Close" onClick={cancel}>
+      <X />
+    </button>
+  );
+  const alert = warning && (
+    <p role="alert" className="warning">
+      {warning}
+    </p>
+  );
+  const introPanel = (
+    <div className="intro">
+      <div className="top">
+        <button aria-label="Quit Defri" title="Quit Defri" onClick={exit}>
+          <X />
+        </button>
+        <div />
+        {gear}
+      </div>
+      <div className="art">
+        <Silk motion={prefs.motion} />
+        {icon}
+      </div>
+      <h1>Meet Defri</h1>
+      <p>Your voice assistant, at the top of your screen.</p>
+      <section>
+        {row(
+          "Microphone",
+          "Active when the listening bar is visible.",
+          <button
+            className={prefs.mic ? "granted" : "enable"}
+            disabled={granting}
+            onClick={() =>
+              prefs.mic ? patch({ mic: false }) : void permission()
+            }
+          >
+            {prefs.mic ? (
+              <>
+                <Check />
+                Allowed
+              </>
+            ) : granting ? (
+              "Checking…"
+            ) : (
+              "Allow"
+            )}
+          </button>,
+        )}
+        {row(
+          "Window access",
+          "Choose a window when you need help.",
+          sw("window", "Window access"),
+        )}
+        {row(
+          "Spoken replies",
+          "Read answers aloud on this device.",
+          sw("voice", "Spoken replies"),
+        )}
+      </section>
+      {alert || (
+        <small className="privacy">
+          <LockKeyhole />
+          Voice and screen processing stay on this PC.
+        </small>
+      )}
+      <button
+        className="primary wide"
+        disabled={!prefs.mic || granting}
+        onClick={start}
+      >
+        Start Defri <ArrowRight />
+      </button>
+      <button
+        className="subtle"
+        disabled={granting}
+        onClick={() => {
+          patch({ mic: false });
+          start();
+        }}
+      >
+        Continue with keyboard only
+      </button>
     </div>
   );
-  const header = (title: string, description: string) => (
-    <>
-      <h2>{title}</h2>
-      <p>{description}</p>
-    </>
-  );
-  function settings() {
-    return (
-      <div className="content">
-        {page === "Commands" && (
+  const settingsPanel = (
+    <div className="preferences">
+      <div className="heading">
+        <button aria-label="Back" onClick={back} disabled={granting}>
+          <ArrowLeft />
+        </button>
+        <h2>Settings</h2>
+        {icon}
+      </div>
+      <div className="tabs">
+        {["Voice", "Access", "Display"].map((t) => (
+          <button
+            key={t}
+            aria-pressed={tab === t}
+            onClick={() => {
+              tabTo(t);
+              warn("");
+            }}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+      {alert}
+      <div className="scroll" key={tab}>
+        {tab === "Voice" ? (
           <>
-            {header(
-              "Commands",
-              "Choose an example, edit the text and press Enter to review it. These commands run without a model.",
-            )}
             <section>
-              {examples.map(({ icon: Icon, title, cmd, color }) => (
-                <button className="item" key={cmd} onClick={() => choose(cmd)}>
-                  <Icon className={color} />
-                  <span>
-                    {title}
-                    <small>{cmd}</small>
-                  </span>
-                  <ArrowUpRight />
-                </button>
-              ))}
+              {row(
+                "Microphone",
+                "Release the microphone between turns.",
+                sw("mic", "Microphone"),
+              )}
+              {row(
+                "Speech language",
+                "Recognition runs on this device.",
+                <select
+                  aria-label="Speech language"
+                  value={prefs.language}
+                  onChange={(e) => patch({ language: e.target.value })}
+                >
+                  <option value="en">English</option>
+                  <option value="ur">اردو</option>
+                  <option value="auto">Automatic</option>
+                </select>,
+              )}
+              {row(
+                "Hold shortcut to talk",
+                "Release the keys to finish.",
+                sw("hold", "Hold shortcut to talk"),
+              )}
+              {row(
+                "Spoken replies",
+                "Uses the installed Windows voice.",
+                sw("voice", "Spoken replies"),
+              )}
+              {row(
+                "Speaking speed",
+                "",
+                <input
+                  aria-label="Speaking speed"
+                  type="range"
+                  min="-3"
+                  max="4"
+                  value={prefs.rate}
+                  onChange={(e) => patch({ rate: +e.target.value })}
+                />,
+              )}
             </section>
-            <p>
-              For inspection, clicks and typing, attach a window. Use the exact
-              label from Inspect window. Notes need a simple .txt filename.
+            <p className="caption">
+              Tap the waveform or press Ctrl + Shift + Space. Defri stops at a
+              pause or after 28 seconds. Enable hands-free mode in the bar menu
+              to listen again after a reply.
+            </p>
+          </>
+        ) : tab === "Access" ? (
+          <>
+            <section>
+              {row(
+                "Window access",
+                "Select one supported window at a time.",
+                sw("window", "Window access"),
+              )}
+              {row(
+                "Guide only",
+                "Answer questions without proposing actions.",
+                sw("guide", "Guide only"),
+              )}
+              {(["launch", "browse", "note", "type", "click"] as const).map(
+                (k) => (
+                  <React.Fragment key={k}>
+                    {row(
+                      titles[k],
+                      "",
+                      <Toggle
+                        label={titles[k]}
+                        value={prefs.allow[k]}
+                        onChange={(v) =>
+                          patch({ allow: { ...prefs.allow, [k]: v } })
+                        }
+                      />,
+                    )}
+                  </React.Fragment>
+                ),
+              )}
+            </section>
+            <p className="caption">
+              Every action needs approval. Avoid sharing sensitive windows. Stop
+              a task with Ctrl + Shift + F12.
+            </p>
+          </>
+        ) : (
+          <>
+            <section>
+              {row(
+                "Appearance",
+                "",
+                <button
+                  className="chip"
+                  onClick={() => patch({ light: !prefs.light })}
+                >
+                  {prefs.light ? (
+                    <>
+                      <Sun />
+                      Light
+                    </>
+                  ) : (
+                    <>
+                      <Moon />
+                      Dark
+                    </>
+                  )}
+                </button>,
+              )}
+              {row(
+                "Motion",
+                "Animate the waveform and transitions.",
+                sw("motion", "Motion"),
+              )}
+            </section>
+            <section>
+              {row(
+                "Voice shortcut",
+                hw && !hw.keys[0]
+                  ? "Unavailable · Already in use"
+                  : "Ctrl + Shift + Space",
+                <Keyboard />,
+              )}
+              {row(
+                "Emergency stop",
+                hw && !hw.keys[1]
+                  ? "Unavailable · Use Esc in Defri"
+                  : "Ctrl + Shift + F12",
+                <StopCircle />,
+              )}
+            </section>
+            <p className="caption">
+              {hw
+                ? hw.cpu + " · " + Math.round(hw.ram / 1073741824) + " GB RAM"
+                : "Windows desktop"}
+              <br />
+              Defri 0.2 · Local speech and vision included
             </p>
           </>
         )}
-        {page === "Sessions" && (
+      </div>
+      <div className="footer">
+        <button onClick={exit}>
+          <Power /> Quit Defri
+        </button>
+        <button className="primary" onClick={back} disabled={granting}>
+          Done
+        </button>
+      </div>
+    </div>
+  );
+  const dock = (
+    <div className="dock">
+      <button
+        className="identity"
+        aria-label="Assistant menu"
+        title="Assistant menu"
+        onClick={() => view("commands")}
+      >
+        {icon}
+      </button>
+      <button
+        className="talk"
+        aria-label={prefs.mic ? "Talk to Defri" : "Enable microphone"}
+        title={prefs.mic ? "Talk · Ctrl + Shift + Space" : "Enable microphone"}
+        onClick={() => void listenNow()}
+      >
+        {prefs.mic ? <Wave /> : <MicOff />}
+        <b>{prefs.guide ? "Guide" : "Defri"}</b>
+      </button>
+      <div className="divider" />
+      <button
+        className={target ? "chosen" : ""}
+        aria-label={target ? "Detach window" : "Attach window"}
+        title={
+          target
+            ? (watch ? "Watching · " : "Attached · ") +
+              target.title +
+              " · Click to detach"
+            : "Attach window"
+        }
+        onClick={() => (target ? off() : void pick())}
+      >
+        {watch ? <Eye /> : <Monitor />}
+        {watch && <sup>{changes || "•"}</sup>}
+      </button>
+      <button
+        aria-label="Keyboard"
+        title="Keyboard · Ctrl + K"
+        onClick={() => input()}
+      >
+        <Keyboard />
+      </button>
+      {gear}
+    </div>
+  );
+  const live = screen === "listen";
+  const listening = (
+    <div className="listening">
+      <div className="livebar">
+        {live ? (
+          <button
+            className="recording"
+            aria-label="Finish speaking"
+            onClick={() => rec.current?.stop()}
+          >
+            <Square fill="currentColor" />
+          </button>
+        ) : (
+          <LoaderCircle className="spin" />
+        )}
+        <div>
+          <b>{status}</b>
+          {live && loop && <small>Hands-free</small>}
+        </div>
+        {live && <Wave active />}
+        <div className="grow" />
+        <button aria-label="Stop" onClick={cancel}>
+          <X />
+        </button>
+      </div>
+      <small dir="auto" className="heard">
+        {draft || (live ? "Speak now. Pause to finish." : "Press Esc to stop.")}
+      </small>
+    </div>
+  );
+  const heading = {
+    type: "Keyboard",
+    window: "Choose a window",
+    commands: "Defri",
+    history: "Recent activity",
+    review: "Review action",
+    result: result?.title,
+    error: "Couldn’t finish",
+  }[
+    screen as
+      "type" | "window" | "commands" | "history" | "review" | "result" | "error"
+  ];
+  const task = (
+    <div className="panel">
+      <div className="heading">
+        {icon}
+        <h2>{heading}</h2>
+        {loop && <small>Hands-free</small>}
+        {close}
+      </div>
+      {alert}
+      {target && (
+        <button
+          className="link connected"
+          onClick={() => {
+            if (screen === "review" || loop) cancel();
+            else off();
+          }}
+        >
+          {watch ? <Eye /> : <Monitor />}
+          <span>
+            {target.title} ·{" "}
+            {watch ? changes + " changes" : image ? "Snapshot" : "Labels"}
+          </span>
+          <X />
+        </button>
+      )}
+      <div className="scroll">
+        {screen === "commands" && (
           <>
-            {header(
-              "Sessions",
-              "The last 25 results stay in memory until you quit Defri.",
-            )}
-            {history.length ? (
+            <div className="actions">
+              <button
+                disabled={!prefs.mic}
+                onClick={() => {
+                  looping.current = true;
+                  repeat(true);
+                  void listenNow(false, true);
+                }}
+              >
+                <AudioLines />
+                Hands-free
+              </button>
+              <button
+                aria-pressed={prefs.guide}
+                onClick={() => patch({ guide: !prefs.guide })}
+              >
+                <BookOpen />
+                {prefs.guide ? "Guide on" : "Guide only"}
+              </button>
+              <button
+                aria-label="Recent activity"
+                onClick={() => view("history")}
+              >
+                <History />
+                Activity
+              </button>
+            </div>
+            <section>
+              {commands.map(([title, example]) => (
+                <button
+                  key={title}
+                  aria-label={title}
+                  className="item"
+                  onClick={() => input(example)}
+                >
+                  <div>
+                    {title}
+                    <small>{example}</small>
+                  </div>
+                  <ChevronRight />
+                </button>
+              ))}
+            </section>
+          </>
+        )}
+        {screen === "history" && (
+          <>
+            <p className="caption">
+              The last 25 results stay in memory until you quit.
+            </p>
+            {entries.length ? (
               <>
                 <section>
-                  {history.map((x) => (
+                  {entries.map((item, i) => (
                     <button
-                      key={x.date}
+                      key={i}
                       className="item"
                       onClick={() => {
-                        display(x);
-                        go("Home");
+                        display(item);
+                        view("result");
                       }}
                     >
-                      <History />
-                      <span>
-                        {x.title}
-                        <small>{new Date(x.date).toLocaleString()}</small>
-                      </span>
+                      <div>
+                        {item.title}
+                        <small>
+                          {new Date(item.time).toLocaleTimeString()}
+                        </small>
+                      </div>
                       <ChevronRight />
                     </button>
                   ))}
                 </section>
                 <button
                   onClick={() => {
-                    log([]);
+                    history([]);
                     display(undefined);
                   }}
                 >
-                  <Trash2 /> Clear history
+                  <Trash2 />
+                  Clear activity
                 </button>
               </>
             ) : (
-              <div className="empty">
-                <History />
-                <h3>No sessions yet</h3>
-                <button onClick={() => choose("")}>
-                  Start a task <ArrowUpRight />
-                </button>
-              </div>
+              <p>No recent activity</p>
             )}
           </>
         )}
-        {page === "Models" && (
+        {screen === "type" && (
           <>
-            {header(
-              "Local models",
-              "Use an installed Ollama model for guidance, writing and natural language commands.",
-            )}
-            <section>
-              <div className="item">
-                <Cpu />
-                <span>
-                  {hw?.cpu || "Hardware"}
-                  <small>
-                    {hw
-                      ? hw.threads +
-                        " threads · " +
-                        gb(hw.ram) +
-                        " RAM · " +
-                        gb(hw.available) +
-                        " available"
-                      : "Detected in the Windows app"}
-                  </small>
-                </span>
-              </div>
-            </section>
-            <div className="line">
-              <h3>On this computer</h3>
-              <button onClick={refresh}>
-                <RefreshCw /> Refresh
+            <textarea
+              placeholder={
+                prefs.guide ? "Ask for guidance…" : "Type one request…"
+              }
+              ref={text}
+              value={draft}
+              maxLength={5000}
+              aria-label="Task"
+              onChange={(e) => write(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault();
+                  void submit(draft);
+                }
+              }}
+            />
+            <div className="buttons">
+              <button onClick={() => view("commands")}>
+                <Command />
+                Examples
+              </button>
+              <button
+                aria-pressed={prefs.guide}
+                onClick={() => patch({ guide: !prefs.guide })}
+              >
+                <BookOpen />
+                Guide
+              </button>
+              <button
+                className="primary"
+                aria-label="Submit task"
+                disabled={!draft.trim()}
+                onClick={() => void submit(draft)}
+              >
+                <ArrowUp />
               </button>
             </div>
+          </>
+        )}
+        {screen === "window" && (
+          <>
+            <p className="caption">
+              Choose a visible window. Hide private content first.
+            </p>
             <section>
-              {[
-                "",
-                ...Array.from(new Set([...options, ...(model ? [model] : [])])),
-              ].map((m) => (
+              {row(
+                "Include a snapshot",
+                "Also read visible text for guidance.",
+                <Toggle
+                  label="Include a snapshot"
+                  value={picture}
+                  onChange={(v) => {
+                    include(v);
+                    if (!v) {
+                      follow(false);
+                      crop("whole");
+                    }
+                  }}
+                />,
+              )}
+              {picture &&
+                row(
+                  "Image area",
+                  "Crop the image and OCR input.",
+                  <select
+                    aria-label="Image area"
+                    value={area}
+                    onChange={(e) => crop(e.target.value)}
+                  >
+                    <option value="whole">Full window</option>
+                    <option value="top">Top half</option>
+                    <option value="bottom">Bottom half</option>
+                    <option value="left">Left half</option>
+                    <option value="right">Right half</option>
+                  </select>,
+                )}
+              {row(
+                "Watch for changes",
+                "Sample this window every 2 seconds for 90 seconds.",
+                <Toggle
+                  label="Watch for changes"
+                  value={track}
+                  onChange={(v) => {
+                    follow(v);
+                    if (v) include(true);
+                  }}
+                />,
+              )}
+            </section>
+            <section>
+              {targets.map((t) => (
                 <button
                   className="item"
-                  key={m}
-                  aria-pressed={m === model}
-                  onClick={() => setModel(m)}
+                  key={t.id}
+                  onClick={() => {
+                    selected.current = {
+                      window: t,
+                      expires: track ? Date.now() + 90000 : Infinity,
+                    };
+                    attach(t);
+                    snapshot(picture);
+                    observe(track);
+                    list([]);
+                    back();
+                  }}
                 >
-                  <Layers />
-                  <span>
-                    {m || "Quick commands only"}
-                    <small>
-                      {m
-                        ? options.includes(m)
-                          ? "Ollama · Local"
-                          : "Unavailable · Refresh after starting Ollama"
-                        : "No model required"}
-                    </small>
-                  </span>
-                  {m === model && <Check className="sky" />}
+                  <Monitor />
+                  <div>
+                    {t.app}
+                    <small>{t.title}</small>
+                  </div>
+                  <ChevronRight />
                 </button>
               ))}
             </section>
-            <p role="status">{status}</p>
-            {hw && (
-              <div className="memory">
-                <div className="line">
-                  <h3>System memory</h3>
-                  <small>{gb(hw.available)} free</small>
-                </div>
-                <meter
-                  min={0}
-                  max={hw.ram}
-                  value={hw.ram - hw.available}
-                  aria-label="Memory in use"
-                />
-                <p>
-                  {hw.available < 4 * 1073741824
-                    ? "Memory is tight. Try quick commands or close other apps before loading a model."
-                    : hw.available < 8 * 1073741824
-                      ? "Start with a small text model. Snapshots need a vision model and additional memory."
-                      : "Try a compact vision model if you plan to attach snapshots."}
-                </p>
-              </div>
+            {!targets.length && (
+              <p>
+                {finding
+                  ? "Checking windows…"
+                  : "Open Notepad, Calculator, Chrome, Edge or Firefox."}
+              </p>
             )}
-            <h3>Connect Ollama</h3>
-            <p>
-              Install Ollama for Windows from ollama.com, then download a local
-              model. For snapshots choose a vision model. Keep Ollama running
-              and select Refresh above. Defri connects only to 127.0.0.1 on port
-              11434. Use a trusted local installation.
-            </p>
-            <button
-              className="setup-link"
-              disabled={!allow.browse}
-              onClick={() => choose("Open https://ollama.com/download/windows")}
-            >
-              Get Ollama for Windows <ArrowUpRight />
+            <button disabled={finding} onClick={() => void pick()}>
+              <RefreshCw />
+              Refresh
             </button>
           </>
         )}
-        {page === "Permissions" && (
+        {screen === "review" && plan && (
           <>
-            {header(
-              "Permissions",
-              "Choose what Defri can do. Every desktop action still needs your approval.",
+            <b className="actionTitle">
+              <ShieldCheck />
+              {titles[plan.kind]}
+            </b>
+            <div className="detail" dir="auto">
+              {[plan.app, plan.name, plan.url, plan.label, plan.text]
+                .filter(Boolean)
+                .join("\n")}
+            </div>
+            {plan.kind === "click" && (
+              <small>
+                This may submit data or change settings. Verify the selected
+                control.
+              </small>
             )}
-            <section>
-              {(
-                [
-                  "launch",
-                  "browse",
-                  "note",
-                  "inspect",
-                  "click",
-                  "type",
-                ] as const
-              ).map((key) => (
-                <div className="item" key={key}>
-                  <span>
-                    {key === "inspect" ? "Window access" : titles[key]}
-                    <small>
-                      {
-                        {
-                          launch: "Notepad, Calculator and Settings",
-                          browse: "HTTPS links in your default browser",
-                          note: "New .txt files in a folder you choose",
-                          inspect:
-                            "Choose one window per request. Images are optional.",
-                          click:
-                            "One named, visible control in the selected window",
-                          type: "A blank Notepad editor only",
-                        }[key]
-                      }
-                    </small>
-                  </span>
-                  <Switch
-                    label={titles[key]}
-                    value={allow[key]}
-                    onChange={(v) => {
-                      if (!v && key === "inspect") detach();
-                      setAllow({ ...allow, [key]: v });
-                    }}
-                  />
-                </div>
-              ))}
-            </section>
-            <p>
-              Only attach windows you trust. Screen images stay in memory during
-              processing. Attached content goes to your configured Ollama
-              service when a model is used.
-            </p>
+            {plan.kind === "note" && (
+              <small>
+                Save and verify a new file, then open it in Notepad.
+              </small>
+            )}
+            <div className="buttons">
+              <button onClick={() => input(draft)}>Edit</button>
+              {prefs.mic && (
+                <button onClick={() => void listenNow()}>
+                  <Mic />
+                  Correct
+                </button>
+              )}
+              <button className="primary" onClick={() => void approve()}>
+                {plan.kind === "note" ? (
+                  <>
+                    <FolderOpen />
+                    Choose folder
+                  </>
+                ) : (
+                  "Approve once"
+                )}
+              </button>
+            </div>
           </>
         )}
-        {page === "Settings" && (
+        {screen === "result" && result && (
           <>
-            {header("Settings", "Make Defri feel at home on your desktop.")}
-            <section>
-              <div className="item">
-                <span>Appearance</span>
-                <div className="seg">
-                  {["dark", "light"].map((m, i) => (
-                    <button
-                      key={m}
-                      aria-pressed={theme === m}
-                      onClick={() => setTheme(m)}
-                    >
-                      {i ? <Sun /> : <Moon />}
-                      {i ? "Light" : "Dark"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="item">
-                <span>
-                  Motion<small>Animate the home screen and transitions</small>
-                </span>
-                <Switch label="Motion" value={motion} onChange={setMotion} />
-              </div>
-              <button className="item" onClick={() => show("keys")}>
-                <Keyboard />
-                <span>Keyboard shortcuts</span>
-                <ChevronRight />
+            <div dir="auto" className="detail">
+              {result.detail}
+            </div>
+            <div className="buttons">
+              {talking && (
+                <button
+                  onClick={() => {
+                    stopLoop();
+                    invalidate();
+                  }}
+                >
+                  <Pause />
+                  Stop audio
+                </button>
+              )}
+              {loop && (
+                <button onClick={cancel}>
+                  <MicOff />
+                  Mute
+                </button>
+              )}
+              <button
+                className="primary"
+                onClick={() => {
+                  if (watch) {
+                    invalidate();
+                    stopLoop();
+                    view("idle");
+                  } else cancel();
+                }}
+              >
+                Done
               </button>
-              <button className="item" onClick={() => show("welcome")}>
-                <Info />
-                <span>Getting started</span>
-                <ChevronRight />
+            </div>
+          </>
+        )}
+        {screen === "error" && (
+          <>
+            <p role="alert">{status}</p>
+            <div className="buttons">
+              <button onClick={settings}>Settings</button>
+              <button className="primary" onClick={() => input(draft)}>
+                Edit request
               </button>
-            </section>
-            <p>Defri 0.1.0 · Windows desktop</p>
+            </div>
           </>
         )}
       </div>
-    );
-  }
+    </div>
+  );
   return (
     <div
+      ref={root}
       className={
         "app " +
-        theme +
-        (thin ? " thin" : "") +
-        (mini ? " mini" : "") +
-        (motion ? "" : " still")
+        (prefs.light ? "light " : "") +
+        (prefs.motion ? "" : "still ") +
+        mode
       }
     >
-      {!mini && (
-        <aside>
-          <div className="brand">
-            {logo}
-            <b>Defri</b>
-          </div>
-          <nav>
-            {Object.entries(pages).map(([name, Icon]) => (
-              <button
-                key={name}
-                title={name}
-                aria-label={name}
-                disabled={locked}
-                className={page === name ? "active" : ""}
-                onClick={() => go(name as Page)}
-              >
-                <Icon />
-                <span>{name}</span>
-              </button>
-            ))}
-          </nav>
-          <div className="bottom">
-            {!setup && (
-              <button
-                title="Getting started"
-                disabled={locked}
-                onClick={() => show("welcome")}
-              >
-                <BookOpen />
-                <span>Getting started</span>
-              </button>
-            )}
-            <button
-              className="local"
-              disabled={locked}
-              title="Local processing"
-              onClick={() => go("Models")}
-            >
-              <Cpu />
-              <span>
-                {model || "On device"}
-                <small>{model ? "Selected model" : "Quick commands"}</small>
-              </span>
-              <ChevronRight />
-            </button>
-          </div>
-        </aside>
-      )}
-      <main>
-        <header>
-          {!mini ? (
-            <button title="Toggle sidebar" onClick={() => setThin(!thin)}>
-              <PanelLeft />
-            </button>
-          ) : (
-            logo
-          )}
-          <strong>{mini ? "Defri" : page}</strong>
-          <div className="spacer" />
-          {!desktop && <small>Preview</small>}
-          {!mini && (
-            <button
-              className="keys"
-              title="Keyboard shortcuts"
-              disabled={locked}
-              onClick={() => show("keys")}
-            >
-              <Keyboard />
-            </button>
-          )}
-          <button
-            className="float"
-            aria-label={mini ? "Expand" : "Floating mode"}
-            title={mini ? "Expand" : "Floating mode"}
-            onClick={toggle}
-          >
-            {mini ? <Maximize2 /> : <Minimize2 />}
-            {mini ? "Expand" : "Floating mode"}
-          </button>
-        </header>
-        <div key={page} className="scroll">
-          {page === "Home" ? home : settings()}
-        </div>
-      </main>
-      <dialog
-        ref={dialog}
-        onCancel={() => show("")}
-        aria-label={
-          modal === "connect"
-            ? "Attach window"
-            : modal === "keys"
-              ? "Shortcuts"
-              : "Welcome"
-        }
-      >
-        <button className="close" aria-label="Close" onClick={() => show("")}>
-          <X />
-        </button>
-        {modal === "connect" ? (
-          <>
-            {header(
-              "Attach a window",
-              "Select one visible window from Notepad, Calculator, Edge, Firefox or Chrome. Access ends after the task.",
-            )}
-            <div className="item">
-              <span>
-                Include a snapshot
-                <small>
-                  Only for model requests. May include sensitive content.
-                </small>
-              </span>
-              <Switch
-                label="Include a snapshot"
-                value={snapshot}
-                onChange={setSnapshot}
-              />
-            </div>
-            {targets.map((t) => (
-              <button
-                key={t.id}
-                className="item"
-                onClick={() => {
-                  attach(t);
-                  setImage(snapshot);
-                  show("");
-                  focus();
-                }}
-              >
-                <Monitor />
-                <span>
-                  {t.app}
-                  <small>{t.title}</small>
-                </span>
-                <ChevronRight />
-              </button>
-            ))}
-            {finding && <p role="status">Looking for visible windows…</p>}
-            {!finding && !targets.length && (
-              <p>
-                {desktop
-                  ? "No supported window found yet."
-                  : "Available in the Windows app."}
-              </p>
-            )}
-            <button disabled={finding} onClick={connect}>
-              <RefreshCw /> Refresh
-            </button>
-          </>
-        ) : modal === "keys" ? (
-          <>
-            {header(
-              "Keyboard shortcuts",
-              "Global shortcuts work while Defri is running.",
-            )}
-            {[
-              "Floating mode",
-              "Emergency stop",
-              "Submit task",
-              "New line",
-              "Cancel or return",
-            ].map((label, i) => (
-              <div className="item" key={label}>
-                <span>{label}</span>
-                <kbd>
-                  {i < 2 && hw && !hw.keys[i]
-                    ? "Unavailable"
-                    : [
-                        "Ctrl Shift Space",
-                        "Ctrl Shift F12",
-                        "Enter",
-                        "Shift Enter",
-                        "Esc",
-                      ][i]}
-                </kbd>
-              </div>
-            ))}
-          </>
-        ) : (
-          <>
-            {logo}
-            {header(
-              "Welcome to Defri",
-              "Start with a quick command. You’ll see a preview before anything changes.",
-            )}
-            <p>
-              Attach a window to inspect its controls. For free-form tasks,
-              connect a local model in Models.
-            </p>
-            <p>
-              Press Esc inside Defri or use the global stop shortcut to cancel
-              pending work. Completed actions remain in place.
-            </p>
-            <button
-              className="primary"
-              onClick={() => {
-                setSetup(true);
-                show("");
-                choose("Open Calculator");
-              }}
-            >
-              Try a command <ArrowUpRight />
-            </button>
-          </>
-        )}
-      </dialog>
+      <div className="surface" key={screen}>
+        {intro
+          ? introPanel
+          : screen === "settings"
+            ? settingsPanel
+            : screen === "idle"
+              ? dock
+              : tools
+                ? task
+                : listening}
+      </div>
     </div>
   );
 }

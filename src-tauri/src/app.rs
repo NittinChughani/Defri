@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -15,7 +15,7 @@ struct Session {
     inference: Mutex<Option<tokio::task::AbortHandle>>,
     pending: Mutex<Option<(u64, Action, Option<Target>)>>,
     keys: Mutex<[bool; 2]>,
-    bounds: Mutex<Option<(tauri::PhysicalSize<u32>, tauri::PhysicalPosition<i32>, bool)>>,
+    overlay: Mutex<Option<tauri::WebviewWindow>>,
 }
 #[tauri::command]
 fn stop(state: State<Session>) {
@@ -23,6 +23,9 @@ fn stop(state: State<Session>) {
 }
 #[tauri::command]
 fn begin(state: State<Session>) -> u64 {
+    if let Some(h) = state.overlay.lock().unwrap().take() {
+        let _ = h.hide();
+    }
     let mut task = state.inference.lock().unwrap();
     let id = state.gate.start();
     if let Some(inference) = task.take() {
@@ -32,35 +35,137 @@ fn begin(state: State<Session>) -> u64 {
     id
 }
 #[tauri::command]
-async fn compact(
-    win: tauri::WebviewWindow,
-    state: State<'_, Session>,
-    enable: bool,
-) -> tauri::Result<()> {
-    let mut bounds = state.bounds.lock().unwrap();
-    if enable && bounds.is_none() {
-        *bounds = Some((
-            win.inner_size()?,
-            win.outer_position()?,
-            win.is_maximized()?,
-        ));
-        win.unmaximize()?;
-        win.set_min_size(Some(LogicalSize::new(380., 245.)))?;
-        win.set_size(LogicalSize::new(508., 340.))?;
-        win.set_always_on_top(true)?;
-        win.center()?;
-    } else if !enable {
-        if let Some((size, pos, max)) = bounds.take() {
-            win.set_always_on_top(false)?;
-            win.set_min_size(Some(LogicalSize::new(730., 565.)))?;
-            win.set_size(size)?;
-            win.set_position(pos)?;
-            if max {
-                win.maximize()?
+async fn position(win: tauri::WebviewWindow, mode: String) -> Result<()> {
+    let monitor = win
+        .current_monitor()
+        .map_err(err)?
+        .or(win.primary_monitor().map_err(err)?)
+        .ok_or("No display")?;
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let (width, height, top) = match mode.as_str() {
+        "setup" => (520., 614., false),
+        "settings" => (540., 650., false),
+        "bar" => (328., 74., true),
+        "listen" => (440., 126., true),
+        "task" => (484., 330., true),
+        "tools" => (490., 476., true),
+        _ => return Err("Invalid view.".into()),
+    };
+    let w = ((width * scale) as u32).min(area.size.width);
+    let h = ((height * scale) as u32).min(area.size.height);
+    let x = area.position.x + ((area.size.width - w) / 2) as i32;
+    let y = area.position.y
+        + if top {
+            (scale * 4.) as i32
+        } else {
+            ((area.size.height - h) / 2) as i32
+        };
+    win.set_always_on_top(top).map_err(err)?;
+    win.set_size(tauri::PhysicalSize::new(w, h)).map_err(err)?;
+    win.set_position(tauri::PhysicalPosition::new(x, y))
+        .map_err(err)?;
+    win.show().map_err(err)
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn root(app: &AppHandle) -> Result<std::path::PathBuf> {
+    Ok(app.path().resource_dir().map_err(err)?.join("runtime"))
+}
+#[tauri::command]
+fn quit(app: AppHandle) {
+    stop(app.state());
+    app.exit(0)
+}
+#[tauri::command]
+async fn speech(app: AppHandle, id: u64, text: String, rate: i32) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::speak(
+            &text.chars().take(900).collect::<String>(),
+            rate,
+            &app.state::<Session>().gate,
+            id,
+        )
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+async fn transcribe(app: AppHandle, id: u64, audio: String, language: String) -> Result<String> {
+    let state = app.state::<Session>();
+    let task = {
+        let mut current = state.inference.lock().unwrap();
+        state.gate.check(id)?;
+        if let Some(prev) = current.take() {
+            prev.abort()
+        }
+        let task = tauri::async_runtime::spawn(model::transcribe(root(&app)?, audio, language));
+        *current = Some(task.inner().abort_handle());
+        task
+    };
+    let result = task.await.map_err(err)?;
+    state.gate.check(id)?;
+    result
+}
+#[tauri::command]
+async fn sample(target: Target, area: desktop::Area) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || desktop::signature(&target, area))
+        .await
+        .map_err(err)?
+}
+async fn reticle(app: AppHandle, id: u64, target: Target, label: String) -> Result<String> {
+    let state = app.state::<Session>();
+    state.gate.check(id)?;
+    let handle = app.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || {
+        desktop::locate(&target, &label, &handle.state::<Session>().gate, id)
+    })
+    .await
+    .map_err(err)??;
+    let highlight = if let Some(window) = app.get_webview_window("highlight") {
+        window
+    } else {
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "highlight",
+            tauri::WebviewUrl::App("highlight.html".into()),
+        )
+        .visible(false)
+        .decorations(false)
+        .shadow(false)
+        .transparent(true)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .focusable(false)
+        .focused(false)
+        .build()
+        .map_err(err)?
+    };
+    highlight.set_ignore_cursor_events(true).map_err(err)?;
+    highlight
+        .set_size(tauri::PhysicalSize::new(
+            (r.right - r.left + 18) as u32,
+            (r.bottom - r.top + 18) as u32,
+        ))
+        .map_err(err)?;
+    highlight
+        .set_position(tauri::PhysicalPosition::new(r.left - 9, r.top - 9))
+        .map_err(err)?;
+    state.gate.check(id)?;
+    highlight.show().map_err(err)?;
+    *state.overlay.lock().unwrap() = Some(highlight.clone());
+    let owner = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..45 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if owner.state::<Session>().gate.check(id).is_err() {
+                return;
             }
         }
-    }
-    Ok(())
+        let _ = highlight.hide();
+    });
+    Ok("Highlighted the control for a few seconds.".into())
 }
 #[tauri::command]
 async fn hardware(state: State<'_, Session>) -> Result<Value> {
@@ -76,18 +181,14 @@ async fn windows() -> Vec<Target> {
     desktop::list()
 }
 #[tauri::command]
-async fn models() -> Result<Vec<String>> {
-    model::models().await
-}
-#[tauri::command]
 async fn plan(
     app: AppHandle,
     id: u64,
     prompt: String,
     allow: Permissions,
-    model: String,
     target: Option<Target>,
     image: bool,
+    area: desktop::Area,
     guide: bool,
 ) -> Result<Action> {
     let session = app.state::<Session>();
@@ -98,18 +199,18 @@ async fn plan(
     if prompt.trim().is_empty() || prompt.len() > 6000 {
         return Err("Use a shorter instruction.".into());
     }
-    let action = if let Some(a) = quick(&prompt).filter(|_| !guide) {
+    let action = if let Some(a) = quick(&prompt).filter(|action| {
+        !guide
+            && (target.is_some()
+                || !matches!(action, Action::Focus { .. })
+                || prompt.to_ascii_lowercase().starts_with("highlight "))
+    }) {
         a
     } else {
-        if model.is_empty() {
-            return Err(
-                "Select a local model for free-form requests, or try a quick command.".into(),
-            );
-        }
         let (labels, pixels) = if let Some(t) = target.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                desktop::observe(&t, &handle.state::<Session>().gate, id, image)
+                desktop::observe(&t, &handle.state::<Session>().gate, id, image, area)
             })
             .await
             .map_err(|e| e.to_string())??
@@ -119,8 +220,13 @@ async fn plan(
         let task = {
             let mut current = session.inference.lock().unwrap();
             session.gate.check(id)?;
-            let handle =
-                tauri::async_runtime::spawn(model::infer(prompt, model, labels, pixels, guide));
+            let handle = tauri::async_runtime::spawn(model::infer(
+                root(&app)?,
+                prompt,
+                labels,
+                pixels,
+                guide,
+            ));
             *current = Some(handle.inner().abort_handle());
             handle
         };
@@ -134,7 +240,7 @@ async fn plan(
     allow.check(&action)?;
     if matches!(
         action,
-        Action::Inspect {} | Action::Click { .. } | Action::Type { .. }
+        Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. }
     ) && target.is_none()
     {
         return Err("Attach a supported app window first.".into());
@@ -157,6 +263,9 @@ async fn approve(app: AppHandle, id: u64) -> Result<String> {
             .filter(|(token, _, _)| *token == id)
             .ok_or("This review expired.")?
     };
+    if let Action::Focus { label } = action {
+        return reticle(app, id, target.ok_or("Select a window first.")?, label).await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let session = app.state::<Session>();
         session.gate.check(id)?;
@@ -183,10 +292,18 @@ pub fn run() {
         .manage(Session::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .on_window_event(|w, event| {
+            if w.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                w.app_handle().exit(0)
+            }
+        })
         .setup(|app| {
             let toggle = app
                 .global_shortcut()
                 .on_shortcut("Ctrl+Shift+Space", |app, _, e| {
+                    if e.state == ShortcutState::Released {
+                        let _ = app.emit("release", ());
+                    }
                     if e.state == ShortcutState::Pressed {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.unminimize();
@@ -210,7 +327,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            begin, stop, compact, hardware, windows, models, plan, approve
+            begin, stop, position, hardware, windows, speech, transcribe, sample, plan, approve,
+            quit
         ])
         .run(tauri::generate_context!())
         .expect("Could not start Defri");

@@ -162,26 +162,62 @@ fn controls(
         Ok(found)
     }
 }
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    Whole,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+impl Area {
+    fn bounds(self, width: i32, height: i32) -> (i32, i32, i32, i32) {
+        let (x, y) = (width / 2, height / 2);
+        match self {
+            Self::Whole => (0, 0, width, height),
+            Self::Top => (0, 0, width, y),
+            Self::Bottom => (0, y, width, height - y),
+            Self::Left => (0, 0, x, height),
+            Self::Right => (x, 0, width - x, height),
+        }
+    }
+}
 pub fn observe(
     t: &Target,
     gate: &Gate,
     id: u64,
     image: bool,
+    area: Area,
 ) -> Result<(Vec<String>, Option<Vec<u8>>)> {
     let h = t.checked()?;
+    // A crop also excludes labels outside it. Only cropped OCR is supplied.
     let (_apt, ui) = automation()?;
-    let names = controls(&ui, h, gate, id)?
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    let mut names: Vec<String> = if image && area != Area::Whole {
+        vec![]
+    } else {
+        controls(&ui, h, gate, id)?
+            .into_iter()
+            .map(|(n, _)| n)
+            .take(70)
+            .collect()
+    };
     gate.check(id)?;
     t.checked()?;
-    let pixels = if image { Some(capture(h)?) } else { None };
+    let pixels = if image { Some(capture(h, area)?) } else { None };
     t.checked()?;
     gate.check(id)?;
+    if let Some(data) = pixels.as_ref() {
+        if let Ok(text) = read_pixels(data) {
+            names.push(format!(
+                "Visible text: {}",
+                text.chars().take(1800).collect::<String>()
+            ))
+        }
+    }
     Ok((names, pixels))
 }
-fn capture(h: HWND) -> Result<Vec<u8>> {
+fn capture(h: HWND, area: Area) -> Result<Vec<u8>> {
     // Request only the selected client area. Never substitute a screen grab.
     let mut rect = RECT::default();
     unsafe { GetClientRect(h, &mut rect) }.map_err(|e| e.to_string())?;
@@ -237,10 +273,25 @@ fn capture(h: HWND) -> Result<Vec<u8>> {
             "This window cannot be captured. Switch off image access to use control labels.".into(),
         );
     }
+    let stride = w as usize * 4;
+    let (x, y, w, hgt) = area.bounds(w, hgt);
+    if w < 1 || hgt < 1 {
+        return Err("Selected region is empty.".into());
+    }
     let step = ((w.max(hgt) + 1439) / 1440) as usize;
     let mut rgb = Vec::new();
-    for row in bytes.chunks_exact(w as usize * 4).step_by(step) {
-        for px in row.chunks_exact(4).step_by(step) {
+    for row in bytes
+        .chunks_exact(stride)
+        .skip(y as usize)
+        .take(hgt as usize)
+        .step_by(step)
+    {
+        for px in row
+            .chunks_exact(4)
+            .skip(x as usize)
+            .take(w as usize)
+            .step_by(step)
+        {
             rgb.extend([px[2], px[1], px[0]])
         }
     }
@@ -511,7 +562,12 @@ mod tests {
                 None,
             )
             .unwrap();
-            let result = capture(window);
+            let result = capture(window, Area::Whole);
+            let half = capture(window, Area::Right).unwrap();
+            let half = png::Decoder::new(std::io::Cursor::new(half))
+                .read_info()
+                .unwrap();
+            assert_eq!((half.info().width, half.info().height), (120, 90));
             DestroyWindow(window).unwrap();
             let bytes = result.unwrap();
             let decoder = png::Decoder::new(std::io::Cursor::new(bytes))
@@ -535,5 +591,139 @@ mod tests {
         let executable = system("notepad.exe").unwrap();
         assert!(Path::new(executable.get_program()).is_absolute());
         assert_eq!(normalized("a\r\nb\rc"), "a\nb\nc");
+    }
+}
+
+fn read_pixels(bytes: &[u8]) -> windows::core::Result<String> {
+    use windows::{
+        Graphics::Imaging::BitmapDecoder,
+        Media::Ocr::OcrEngine,
+        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
+    };
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.get()?;
+    stream.Seek(0)?;
+    let bitmap = BitmapDecoder::CreateAsync(&stream)?
+        .get()?
+        .GetSoftwareBitmapAsync()?
+        .get()?;
+    Ok(OcrEngine::TryCreateFromUserProfileLanguages()?
+        .RecognizeAsync(&bitmap)?
+        .get()?
+        .Text()?
+        .to_string())
+}
+
+pub fn locate(t: &Target, label: &str, gate: &Gate, id: u64) -> Result<RECT> {
+    let h = t.checked()?;
+    let (_apt, ui) = automation()?;
+    let items = controls(&ui, h, gate, id)?;
+    let mut matches = items.iter().filter(|(s, _)| s.eq_ignore_ascii_case(label));
+    let (_, node) = matches
+        .next()
+        .ok_or("No matching control. Try Inspect window for available names.")?;
+    if matches.next().is_some() {
+        return Err("More than one control has that name.".into());
+    }
+    t.checked()?;
+    let r = unsafe { node.CurrentBoundingRectangle() }.map_err(|e| e.to_string())?;
+    if r.right <= r.left
+        || r.bottom <= r.top
+        || unsafe {
+            GetAncestor(
+                WindowFromPoint(POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                }),
+                GA_ROOT,
+            )
+        } != h
+    {
+        return Err("The control is covered. Bring the window into view.".into());
+    }
+    Ok(r)
+}
+
+// Watch the selected client area, never the whole desktop. Hash a sparse grid
+// in place, retaining only a change token between samples.
+pub fn signature(t: &Target, area: Area) -> Result<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let h = t.checked()?;
+    let mut hash = DefaultHasher::new();
+    unsafe {
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r).map_err(|e| e.to_string())?;
+        let (x, y, width, height) = area.bounds(r.right, r.bottom);
+        (r.right, r.bottom).hash(&mut hash);
+        let src = GetDC(Some(h));
+        if src.is_invalid() {
+            return Err("Window unavailable.".into());
+        }
+        let dc = CreateCompatibleDC(Some(src));
+        let bmp = CreateCompatibleBitmap(src, 40, 24);
+        let mut ok = false;
+        if !dc.is_invalid() && !bmp.is_invalid() {
+            let prev = SelectObject(dc, bmp.into());
+            SetStretchBltMode(dc, HALFTONE);
+            ok = StretchBlt(dc, 0, 0, 40, 24, Some(src), x, y, width, height, SRCCOPY).as_bool();
+            if ok {
+                for y in 0..24 {
+                    for x in 0..40 {
+                        (GetPixel(dc, x, y).0 & 0xf0f0f0).hash(&mut hash)
+                    }
+                }
+            }
+            SelectObject(dc, prev);
+        }
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp.into());
+        }
+        if !dc.is_invalid() {
+            let _ = DeleteDC(dc);
+        }
+        let _ = ReleaseDC(Some(h), src);
+        if !ok {
+            return Err("Could not track changes.".into());
+        }
+    }
+    t.checked()?;
+    Ok(format!("{:x}", hash.finish()))
+}
+
+pub fn speak(text: &str, rate: i32, gate: &Gate, id: u64) -> Result<()> {
+    use windows::Win32::Media::Speech::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let _apt = Apartment;
+        let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| "Windows voice unavailable.")?;
+        let _ = voice.SetRate(rate.clamp(-3, 4));
+        gate.check(id)?;
+        voice
+            .Speak(
+                &HSTRING::from(text),
+                (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32,
+                None,
+            )
+            .map_err(|_| "Check the Windows speech output device.")?;
+        for _ in 0..1800 {
+            std::thread::sleep(Duration::from_millis(45));
+            let mut status = SPVOICESTATUS::default();
+            voice
+                .GetStatus(&mut status, std::ptr::null_mut())
+                .map_err(|e| e.to_string())?;
+            if status.dwRunningState == SPRS_DONE.0 as u32 {
+                return Ok(());
+            }
+            if gate.check(id).is_err() {
+                break;
+            }
+        }
+        let _ = voice.Speak(PCWSTR::null(), SPF_PURGEBEFORESPEAK.0 as u32, None);
+        Ok(())
     }
 }

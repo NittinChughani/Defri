@@ -1,152 +1,231 @@
 import { test, expect, type Page } from "@playwright/test";
 async function desktop(page: Page) {
   await page.addInitScript(() => {
-    const calls: any[] = [];
+    const requests: any[] = [],
+      modes: string[] = [],
+      streams: MediaStream[] = [];
+    const get = navigator.mediaDevices.getUserMedia.bind(
+      navigator.mediaDevices,
+    );
+    navigator.mediaDevices.getUserMedia = async (options) => {
+      const s = await get(options);
+      streams.push(s);
+      return s;
+    };
     Object.assign(window, {
       isTauri: true,
-      calls,
+      requests,
+      modes,
+      streams,
       __TAURI_INTERNALS__: {
         transformCallback: () => 1,
         invoke: async (cmd: string, data: any) => {
-          calls.push({ cmd, data });
+          requests.push({ cmd, data });
+          if (cmd === "position") modes.push(data.mode);
           if (cmd === "hardware")
-            return {
-              cpu: "Test CPU",
-              threads: 8,
-              ram: 8589934592,
-              available: 4294967296,
-              keys: [true, true],
-            };
-          if (cmd === "models") return ["local-example"];
+            return { cpu: "Sample", ram: 8 * 1073741824, keys: [true, true] };
           if (cmd === "windows")
-            return [{ id: 2, pid: 3, app: "Notepad", title: "Intro" }];
+            return [{ app: "Notepad", title: "Document", id: 2, pid: 3 }];
           if (cmd === "begin") return 1;
+          if (cmd === "transcribe") return "Open Calculator.";
           if (cmd === "plan") {
-            if (data.prompt === "wait")
-              await new Promise((resolve) =>
-                Object.assign(window, { finish: resolve }),
-              );
-            if (data.guide) return { kind: "answer", text: "A local answer" };
-            if (data.prompt.startsWith("Note "))
-              return {
-                kind: "note",
-                name: "Introduction.txt",
-                text: "Example",
-              };
+            if (data.prompt === "slow")
+              await new Promise((r) => Object.assign(window, { finish: r }));
+            if (data.guide)
+              return { kind: "answer", text: "Look in the toolbar." };
+            if (!data.allow.launch) throw "Disabled in Permissions";
             return { kind: "launch", app: "Calculator" };
           }
-          if (cmd === "approve") return "Action complete";
-          return 1;
+          if (cmd === "approve") return "Opened Calculator.";
+          if (cmd === "sample") return String(Date.now());
         },
       },
     });
   });
   await page.goto("/");
 }
-const approvals = (page: Page) =>
+const button = (page: Page, name: string) =>
+  page.getByRole("button", { name, exact: true });
+const keyboard = async (page: Page) =>
+  button(page, "Continue with keyboard only").click();
+const count = (page: Page, cmd: string) =>
   page.evaluate(
-    () => (window as any).calls.filter((x: any) => x.cmd === "approve").length,
+    (c) => (window as any).requests.filter((r: any) => r.cmd === c).length,
+    cmd,
   );
-test("preview cannot send desktop actions", async ({ page }) => {
-  await page.goto("/");
-  await page.getByText("Create a note").click();
-  await page.getByLabel("Task", { exact: true }).press("Enter");
-  await expect(page.getByRole("alert")).toContainText("interface preview");
-});
-test("review, edit and approve only once, then clear sessions", async ({
+test("permission first, separate preferences and top dock on relaunch", async ({
   page,
 }) => {
   await desktop(page);
-  await page.getByText("Getting started").click();
-  await page.getByText("Try a command").click();
-  const input = page.getByLabel("Task", { exact: true });
-  await input.press("Enter");
-  await page.getByText("Edit", { exact: true }).click();
-  await expect(input).toHaveValue("Open Calculator");
-  await input.press("Enter");
-  await expect(page.getByText("Review action")).toBeVisible();
-  expect(await approvals(page)).toEqual(0);
-  await page.getByText("Approve once").click();
-  await expect(page.getByText("Action complete")).toBeVisible();
-  expect(await approvals(page)).toEqual(1);
-  await page.getByTitle("Sessions").click();
-  await page.getByText("Clear history").click();
-  await expect(page.getByText("No sessions yet")).toBeVisible();
-});
-test("stop invalidates late proposals", async ({ page }) => {
-  await desktop(page);
-  const input = page.getByLabel("Task", { exact: true });
-  await input.fill("wait");
-  await input.press("Enter");
-  await page.waitForFunction(() => !!(window as any).finish);
-  await page.getByText("Stop", { exact: true }).click();
-  await page.evaluate(() => (window as any).finish());
-  await expect(page.getByRole("alert")).toContainText("Stopped");
-  await expect(page.getByText("Approve once")).toHaveCount(0);
-  expect(await approvals(page)).toBe(0);
-});
-test("disabled permissions survive restart", async ({ page }) => {
-  await desktop(page);
-  await page.getByTitle("Permissions").click();
-  await page.getByRole("switch", { name: "Launch app" }).click();
-  await page.getByRole("switch", { name: "Read visible controls" }).click();
+  await expect(button(page, "Start Defri")).toBeDisabled();
+  await button(page, "Settings").click();
+  await button(page, "Display").click();
+  await button(page, "Dark").click();
+  await page.getByRole("switch", { name: "Motion" }).click();
+  await button(page, "Done").click();
+  await keyboard(page);
+  await expect(page.locator(".light.still.bar")).toBeVisible();
+  await expect(page.getByRole("textbox")).toHaveCount(0);
   await page.reload();
-  await page.getByTitle("Attach window").click();
-  await expect(page.getByRole("alert")).toContainText("window access");
-  await page.getByText("Launch Calculator").click();
-  await page.getByLabel("Submit task").click();
-  await expect(page.getByRole("alert")).toContainText("disabled");
-  expect(await approvals(page)).toBe(0);
+  await expect(button(page, "Keyboard")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).streams.length)).toBe(0);
+  await expect
+    .poll(() => page.evaluate(() => (window as any).modes))
+    .toEqual(["bar"]);
 });
-test("image access requires explicit attachment and ends after guidance", async ({
+test("real Web Audio capture with synthetic mic releases on pause and proposes a single action", async ({
   page,
 }) => {
   await desktop(page);
-  await page.getByTitle("Models").click();
-  await page.getByText("local-example", { exact: false }).first().click();
-  await page.getByTitle("Home", { exact: true }).click();
-  await page.getByText("Guide", { exact: true }).click();
-  await page.getByTitle("Attach window").click();
-  await page.getByRole("switch").click();
-  await page.getByText("Intro", { exact: true }).click();
-  await page.getByLabel("Task", { exact: true }).fill("Explain the window");
-  await page.getByLabel("Submit task").click();
-  await expect(page.getByText("A local answer")).toBeVisible();
-  const request = await page.evaluate(
-    () => (window as any).calls.find((x: any) => x.cmd === "plan").data,
-  );
-  expect(request).toMatchObject({
-    image: true,
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(button(page, "Finish speaking")).toBeVisible();
+  await page.waitForTimeout(1700);
+  await button(page, "Finish speaking").click();
+  await expect(button(page, "Approve once")).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      (window as any).streams.every((s: MediaStream) => !s.active),
+    ),
+  ).toBe(true);
+  expect(await count(page, "approve")).toBe(0);
+  await button(page, "Approve once").click();
+  await expect(page.getByText("Opened Calculator.")).toBeVisible();
+  expect(await count(page, "approve")).toBe(1);
+});
+test("editing and stopping a delayed proposal never runs it", async ({
+  page,
+}) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Assistant menu").click();
+  await button(page, "Launch an app").click();
+  await button(page, "Submit task").click();
+  await button(page, "Edit").click();
+  await page.getByLabel("Task", { exact: true }).fill("slow");
+  await button(page, "Submit task").click();
+  await page.waitForFunction(() => !!(window as any).finish);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => (window as any).finish());
+  await expect(button(page, "Keyboard")).toBeVisible();
+  expect(await count(page, "approve")).toBe(0);
+});
+test("attached snapshots expire and guide mode cannot execute", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await button(page, "Attach window").click();
+  await page.getByRole("switch", { name: "Include a snapshot" }).click();
+  await page.getByLabel("Image area").selectOption("left");
+  await page.getByText("Document", { exact: true }).click();
+  await button(page, "Keyboard").click();
+  await button(page, "Guide").click();
+  await page.getByLabel("Task", { exact: true }).fill("Help");
+  await button(page, "Submit task").click();
+  await expect(page.getByText("Look in the toolbar.")).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as any).requests.find((r: any) => r.cmd === "plan").data,
+    ),
+  ).toMatchObject({
     guide: true,
-    model: "local-example",
+    image: true,
+    area: "left",
     target: { id: 2 },
   });
-  await page.getByText("New task").click();
-  await expect(page.getByLabel("Detach window")).toHaveCount(0);
-  await page.getByTitle("Attach window").click();
-  await expect(page.getByRole("switch")).not.toBeChecked();
-  expect(await approvals(page)).toBe(0);
+  await button(page, "Done").click();
+  await expect(button(page, "Attach window")).toBeVisible();
+  expect(await count(page, "approve")).toBe(0);
 });
-test("theme and motion preferences, small window and compact review", async ({
+test("screen change tracking needs permission and can be detached", async ({
   page,
 }) => {
   await desktop(page);
-  await page.setViewportSize({ width: 730, height: 565 });
-  await page.getByTitle("Settings", { exact: true }).click();
-  await page.getByText("Light", { exact: true }).click();
-  await page.getByRole("switch").click();
+  await keyboard(page);
+  await button(page, "Attach window").click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await button(page, "Done").click();
+  await button(page, "Attach window").click();
+  await page.getByRole("switch", { name: "Watch for changes" }).click();
+  await page.getByText("Document", { exact: true }).click();
+  await expect.poll(() => count(page, "sample")).toBeGreaterThan(1);
+  await button(page, "Detach window").click();
+  await expect(button(page, "Attach window")).toBeVisible();
+});
+test("no access after denied microphone and shortcut alternative works", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      throw Error("Denied");
+    };
+  });
+  await button(page, "Allow").click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(button(page, "Start Defri")).toBeDisabled();
+  await keyboard(page);
+  await page.keyboard.press("Control+k");
+  await expect(page.getByLabel("Task", { exact: true })).toBeFocused();
+  expect(await count(page, "transcribe")).toBe(0);
+});
+test("manual permissions persist and limit new requests", async ({ page }) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Settings").click();
+  await button(page, "Access").click();
+  await page.getByRole("switch", { name: "Launch app" }).click();
   await page.reload();
-  await expect(page.locator(".light.still")).toBeVisible();
-  await page.getByText("Create a note").click();
-  await page.getByTitle("Floating mode").click();
-  await page.setViewportSize({ width: 380, height: 245 });
-  await page.getByLabel("Submit task").click();
-  await expect(page.getByText("Choose folder & save")).toBeVisible();
-  expect(
-    await page
-      .locator(".scroll")
-      .evaluate((e) => e.scrollWidth - e.clientWidth),
-  ).toBe(0);
+  await button(page, "Keyboard").click();
+  await page.getByLabel("Task", { exact: true }).fill("Open Calculator");
+  await button(page, "Submit task").click();
+  await expect(page.getByRole("alert")).toContainText("Disabled");
+  expect(await count(page, "approve")).toBe(0);
+});
+test("hands-free releases the microphone, speaks, rearms and stops on Escape", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Assistant menu").click();
+  await button(page, "Guide only").click();
+  await button(page, "Hands-free").click();
+  await expect
+    .poll(() => count(page, "transcribe"), { timeout: 11000 })
+    .toBeGreaterThan(0);
+  await expect(
+    page.getByText("Open Calculator.", { exact: true }),
+  ).toBeVisible();
+  await button(page, "Finish speaking").click();
+  await expect.poll(() => count(page, "speech")).toBe(1);
+  await expect(page.getByText("Listening", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("alert")).toContainText("Stopped");
+  await expect(button(page, "Keyboard")).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).streams.every((s: MediaStream) => !s.active),
+      ),
+    )
+    .toBe(true);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("detaching during review invalidates the proposal", async ({ page }) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await button(page, "Attach window").click();
+  await page.getByText("Document", { exact: true }).click();
+  await button(page, "Keyboard").click();
+  await page.getByLabel("Task", { exact: true }).fill("Click Back");
+  await button(page, "Submit task").click();
+  await expect(button(page, "Approve once")).toBeVisible();
+  await page.locator(".connected").click();
+  await expect(button(page, "Approve once")).toHaveCount(0);
+  expect(await count(page, "approve")).toBe(0);
 });

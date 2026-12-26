@@ -2,8 +2,18 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--force-renderer-accessibility"
-$process = Start-Process -FilePath "$PSScriptRoot/../src-tauri/target/release/defri.exe" -PassThru
+$setup = Get-ChildItem "$PSScriptRoot/../src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+$install = Join-Path $env:RUNNER_TEMP "DefriInstalled"
+$installer = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$install" -Wait -PassThru
+if ($installer.ExitCode -ne 0) { throw "Installation failed" }
+foreach ($file in @("speech/multi.bin","speech/whisper-cli.exe","vision/model.gguf","vision/llama-server.exe","vision/projector.gguf")) {
+    $copy = Get-FileHash "$install/runtime/$file"
+    $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
+    if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }
+}
+$process = Start-Process -FilePath "$install/defri.exe" -PassThru
 function Find-DefriElement([string]$label, [switch]$Button) {
     Write-Output "Waiting for $label" | Out-Host
     $condition = [System.Windows.Automation.PropertyCondition]::new(
@@ -41,20 +51,37 @@ function Find-DefriElement([string]$label, [switch]$Button) {
 }
 function Invoke-DefriButton([string]$label) {
     $element = Find-DefriElement $label -Button
+    $element.SetFocus()
+    Start-Sleep -Milliseconds 350
     $invoke = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $invoke.Invoke()
     Write-Output "Invoked $label"
-    Start-Sleep -Milliseconds 550
+    Start-Sleep -Milliseconds 1100
+    # Only exercise navigation controls. If the WebView consumed the first
+    # activation to acquire focus, retry via its focused keyboard control.
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($focused -and $focused.Current.Name -eq $label -and
+        [System.Windows.Automation.Automation]::Compare($element,$focused)) {
+        Write-Output "Activating the still-focused $label with Enter"
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Start-Sleep -Milliseconds 800
+    }
 }
 try {
-    Invoke-DefriButton "Launch Calculator"
+    $null = Find-DefriElement "Settings" -Button
+    Start-Sleep -Seconds 2
+    Invoke-DefriButton "Settings"
+    Invoke-DefriButton "Done"
+    Invoke-DefriButton "Continue with keyboard only"
+    $bar = Find-DefriElement "Keyboard" -Button
+    if ($bar.Current.BoundingRectangle.Top -gt 140) { throw "Assistant did not dock at the top" }
+    Invoke-DefriButton "Assistant menu"
+    Invoke-DefriButton "Launch an app"
     Invoke-DefriButton "Submit task"
     $null = Find-DefriElement "Approve once" -Button
     Invoke-DefriButton "Edit"
     $null = Find-DefriElement "Task"
-    Invoke-DefriButton "Floating mode"
-    $null = Find-DefriElement "Expand" -Button
-    Write-Output "Verified the release WebView, Rust command review and floating window."
+    Write-Output "Verified the installed app, permissions, top bar and action review."
 } finally {
     if (-not $process.HasExited) {
         $null = $process.CloseMainWindow()
