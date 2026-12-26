@@ -1,4 +1,5 @@
 pub mod window;
+mod programs;
 // Capture requires an attachment. Direct named commands can target a permitted active app.
 use crate::core::{save_new, Action, Gate, Result};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,7 @@ fn identify(hwnd: HWND) -> Option<Target> {
             "calculatorapp.exe" | "calculator.exe" => "Calculator",
             "msedge.exe" => "Edge",
             "chrome.exe" => "Chrome",
+            "brave.exe" => "Brave",
             "firefox.exe" => "Firefox",
             _ => return None,
         };
@@ -336,10 +338,16 @@ fn open(uri: &str) -> Result<String> {
     }
     Ok("Windows accepted the request. Check the destination in the opened app.".into())
 }
-fn browser(app: &str, url: &str, gate: &Gate, id: u64) -> Result<String> {
+fn start_program(app: &str, url: Option<&str>, gate: &Gate, id: u64) -> Result<String> {
     use windows::Win32::UI::Shell::*;
     let relative = match app {
-        "Browser" => return open(url),
+        "Browser" => return open(url.ok_or("Missing website.")?),
+        "Brave" => "BraveSoftware/Brave-Browser/Application/brave.exe",
+        "VS Code" => "Microsoft VS Code/Code.exe",
+        "Word" => "Microsoft Office/root/Office16/WINWORD.EXE",
+        "Excel" => "Microsoft Office/root/Office16/EXCEL.EXE",
+        "PowerPoint" => "Microsoft Office/root/Office16/POWERPNT.EXE",
+        "Spotify" => "Spotify/Spotify.exe",
         "Chrome" => "Google/Chrome/Application/chrome.exe",
         "Edge" => "Microsoft/Edge/Application/msedge.exe",
         "Firefox" => "Mozilla Firefox/firefox.exe",
@@ -349,6 +357,7 @@ fn browser(app: &str, url: &str, gate: &Gate, id: u64) -> Result<String> {
         FOLDERID_ProgramFiles,
         FOLDERID_ProgramFilesX86,
         FOLDERID_LocalAppData,
+        FOLDERID_RoamingAppData,
     ] {
         let directory = unsafe {
             let Ok(raw) = SHGetKnownFolderPath(&folder, KF_FLAG_DEFAULT, None) else {
@@ -358,27 +367,41 @@ fn browser(app: &str, url: &str, gate: &Gate, id: u64) -> Result<String> {
             CoTaskMemFree(Some(raw.0.cast()));
             path.map_err(|e| e.to_string())?
         };
-        let exe = PathBuf::from(directory).join(relative);
+        let mut exe = PathBuf::from(&directory).join(relative);
+        if app == "VS Code" && folder == FOLDERID_LocalAppData {
+            exe = PathBuf::from(&directory).join("Programs").join(relative);
+        }
         if !exe.is_file() {
             continue;
         }
         gate.check(id)?;
-        Command::new(exe)
-            .arg(url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        for _ in 0..36 {
-            gate.check(id)?;
-            if window::foreground().is_some_and(|t| t.app == app) {
-                return Ok(format!("{app} is active. Navigation requested."));
-            }
-            std::thread::sleep(Duration::from_millis(75));
-        }
-        return Err(format!(
-            "Sent the address to {app}, but couldn’t verify the active window."
-        ));
+        let mut command = Command::new(exe);
+        if let Some(address) = url { command.arg(address); }
+        command.spawn().map_err(|e| e.to_string())?;
+        return Ok(if let Some(address) = url {
+            format!("Sent {} to {app}", address[8..].split('/').next().unwrap_or("site"))
+        } else {
+            format!("Started {app}")
+        });
     }
-    Err(format!("Couldn’t find {app}. Try the default browser."))
+    Err(format!("Couldn’t find {app} in the standard install locations."))
+}
+fn launch(app: &str, gate: &Gate, id: u64) -> Result<String> {
+    gate.check(id)?;
+    let name = match app {
+        "Settings" => return open("ms-settings:"),
+        "File Explorer" => return open("shell:MyComputerFolder"),
+        "Calculator" => "calc.exe",
+        "Notepad" => "notepad.exe",
+        "Paint" => "mspaint.exe",
+        "Snipping Tool" => "SnippingTool.exe",
+        "Task Manager" => "Taskmgr.exe",
+        _ => return start_program(app,None,gate,id),
+    };
+    let mut cmd = system(name)?;
+    gate.check(id)?;
+    cmd.spawn().map_err(|e| e.to_string())?;
+    Ok(format!("Started {app}"))
 }
 // Wait for a control to appear after a user-approved click. Do not
 // reuse a UIA element or screen coordinate across steps or reviews.
@@ -452,21 +475,13 @@ pub fn execute(
             id,
             background,
         ),
-        Action::Launch { app } => {
-            if app == "Settings" {
-                return open("ms-settings:");
-            }
-            let mut cmd = system(if app == "Calculator" {
-                "calc.exe"
-            } else {
-                "notepad.exe"
-            })?;
-            gate.check(id)?;
-            cmd.spawn().map_err(|e| e.to_string())?;
-            Ok(format!("Launched {app}."))
+        Action::Launch { app } => launch(&app,gate,id),
+        Action::Installed { app } => programs::launch(&app,gate,id),
+        Action::Browse { url } => {
+            open(&url)?;
+            Ok(format!("Sent {} to your browser", url[8..].split('/').next().unwrap_or("site")))
         }
-        Action::Browse { url } => open(&url),
-        Action::Browser { app, url } => browser(&app, &url, gate, id),
+        Action::Browser { app, url } => start_program(&app, Some(&url), gate, id),
         Action::Note { name, text } => {
             let dir = dir.ok_or("Choose a destination first.")?;
             let path = save_new(&dir, &name, &text)?;

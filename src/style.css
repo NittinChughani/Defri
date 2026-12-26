@@ -689,3 +689,16 @@ textarea::placeholder {
 .listen .surface {
   animation-duration: 180ms;
 }
+
+.preferences details {
+  margin-top: 14px;
+}
+.preferences summary {
+  padding: 10px 12px;
+  color: var(--muted);
+  cursor: pointer;
+  font-weight: 550;
+}
+.preferences summary:hover {
+  color: var(--fg);
+}

@@ -22,6 +22,8 @@ pub struct Decoder {
     bytes: usize,
     prefix: String,
     create: Create,
+    words: unsafe extern "C" fn(Handle,i32),
+    uncertain: bool,
     feed: Feed,
     partial: Read,
     segment: Read,
@@ -82,6 +84,8 @@ impl Decoder {
             log(-1);
             let mut decoder = Self {
                 create: symbol!("vosk_recognizer_new", Create),
+                words: symbol!("vosk_recognizer_set_words", unsafe extern "C" fn(Handle,i32)),
+                uncertain: false,
                 feed: symbol!("vosk_recognizer_accept_waveform", Feed),
                 partial: symbol!("vosk_recognizer_partial_result", Read),
                 segment: symbol!("vosk_recognizer_result", Read),
@@ -123,6 +127,8 @@ impl Decoder {
             if self.recognizer.is_null() {
                 return Err("Could not start listening.".into());
             }
+            self.uncertain = false;
+            unsafe { (self.words)(self.recognizer,1); }
         }
         self.bytes += pcm.len();
         if self.bytes > 960000 {
@@ -152,6 +158,9 @@ impl Decoder {
         let data: serde_json::Value =
             serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())
                 .map_err(|e| e.to_string())?;
+        if let Some(words) = data["result"].as_array() {
+            self.uncertain |= words.iter().any(|word| word["conf"].as_f64().is_some_and(|v| v < 0.70));
+        }
         let text = format!("{} {}", self.prefix, data[key].as_str().unwrap_or_default())
             .trim()
             .to_owned();
@@ -184,14 +193,16 @@ struct Request {
 }
 #[derive(Serialize, Deserialize)]
 struct Reply {
+    uncertain: bool,
     text: String,
     error: Option<String>,
 }
 
-fn reply(out: &mut impl Write, result: Result<String>) -> std::io::Result<()> {
+fn reply(out: &mut impl Write, uncertain: bool, result: Result<String>) -> std::io::Result<()> {
     let message = match result {
-        Ok(text) => Reply { text, error: None },
+        Ok(text) => Reply { uncertain, text, error: None },
         Err(error) => Reply {
+            uncertain,
             text: String::new(),
             error: Some(error),
         },
@@ -212,13 +223,13 @@ pub fn worker() {
         .and_then(|root| Decoder::load_at(&root, true))
     {
         Ok(d) => {
-            if reply(&mut out, Ok(String::new())).is_err() {
+            if reply(&mut out, false, Ok(String::new())).is_err() {
                 return;
             }
             d
         }
         Err(e) => {
-            let _ = reply(&mut out, Err(e));
+            let _ = reply(&mut out, false, Err(e));
             return;
         }
     };
@@ -239,12 +250,13 @@ pub fn worker() {
             let bytes = STANDARD.decode(r.audio).map_err(|e| e.to_string())?;
             decoder.push(r.id, &bytes, r.end)
         })();
-        if reply(&mut out, result).is_err() {
+        if reply(&mut out, decoder.uncertain, result).is_err() {
             break;
         }
     }
 }
 pub struct Worker {
+    pub uncertain: bool,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -263,6 +275,7 @@ impl Worker {
         let input = child.stdin.take().ok_or("Speech input unavailable.")?;
         let output = BufReader::new(child.stdout.take().ok_or("Speech output unavailable.")?);
         let mut worker = Self {
+            uncertain:false,
             child,
             input,
             output,
@@ -277,6 +290,7 @@ impl Worker {
             .map_err(|e| e.to_string())?;
         let reply: Reply = serde_json::from_str(&line)
             .map_err(|_| "English speech engine stopped. Retry or repair Defri.")?;
+        self.uncertain = reply.uncertain;
         match reply.error {
             Some(e) => Err(e),
             None => Ok(reply.text),

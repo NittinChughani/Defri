@@ -113,8 +113,14 @@ impl Request {
             return Err("Please repeat the request.".into());
         }
         let s = p.to_ascii_lowercase();
-        if s.starts_with("type ") || s.contains("note ") || s.starts_with("open https://") {
+        if s.starts_with("type ") || s.starts_with("note ") || s.contains(" a note ") {
             return Ok(quick(p).map(|a| vec![a]));
+        }
+        if self.advisory() && !s.starts_with("search ") && !s.starts_with("google ") && !s.starts_with("look up ") {
+            return Ok(None);
+        }
+        if let Some((op,_)) = self.named_window() {
+            return Ok(Some(vec![Action::Window {op}]));
         }
         if let Some(a) = web(&s, p)? {
             return Ok(Some(vec![a]));
@@ -140,7 +146,46 @@ impl Request {
                 return Err("I couldn’t confirm all the steps. Nothing was run.".into());
             }
         }
-        Ok(single(p).map(|a| vec![a]))
+        let action = single(p);
+        if action.is_none() && !self.advisory() && (self.launch_intent() ||
+            ["minimize ", "minimise ", "maximize ", "maximise ", "close ", "restore "].iter().any(|prefix| s.starts_with(prefix))) {
+            return Err("I couldn’t match the app or website. No window was changed.".into());
+        }
+        Ok(action.map(|a| vec![a]))
+    }
+    pub fn named_window(&self) -> Option<(WindowOp, &'static str)> {
+        let s = self.words.to_ascii_lowercase();
+        let (verb, name) = s.split_once(' ')?;
+        let op = match verb {
+            "minimize" | "minimise" => WindowOp::Minimize,
+            "maximize" | "maximise" => WindowOp::Maximize,
+            "restore" => WindowOp::Restore,
+            "close" => WindowOp::Close,
+            _ => return None,
+        };
+        let app = match name.trim_start_matches("the ").trim_end_matches(" window") {
+            "brave" | "brave browser" => "Brave",
+            "chrome" | "google chrome" => "Chrome",
+            "firefox" | "fire fox" => "Firefox",
+            "edge" | "microsoft edge" => "Edge",
+            "notepad" | "note pad" => "Notepad",
+            "calculator" => "Calculator",
+            _ => return None,
+        };
+        Some((op,app))
+    }
+
+    pub fn launch_intent(&self) -> bool {
+        let s = self.words.to_ascii_lowercase();
+        s.split_whitespace().any(|w| matches!(w,"open"|"launch"|"start"|"visit"|"browser"|"search"|"brave"|"chrome"|"firefox"|"instagram"|"website"))
+            || s.starts_with("switch to ") || s.starts_with("go to ") || s.starts_with("take me to ")
+    }
+    pub fn needs_second_pass(&self, uncertain: bool) -> bool {
+        let words = self.words.to_ascii_lowercase();
+        if matches!(words.as_str(), "stop" | "cancel" | "never mind" | "nevermind" | "turn off guide mode" | "turn off guide only") {
+            return false;
+        }
+        uncertain || matches!(self.direct().ok().flatten().as_deref(), Some([Action::Installed {..}])) || (!self.advisory() && !self.follow_up() && !matches!(self.direct(),Ok(Some(_))))
     }
     pub fn follow_up(&self) -> bool {
         matches!(
@@ -192,6 +237,27 @@ impl Request {
             })
     }
 }
+// Never let an uncertain app request change the desktop or become
+// a different destination when the recognizers disagree.
+pub fn reconcile(first: &str, second: &str) -> Result<String> {
+    let a = Request::new(first);
+    let b = Request::new(second);
+    let original = a.direct().ok().flatten();
+    let revised = b.direct().ok().flatten();
+    if a.background != b.background || (a.advisory() && !b.advisory()) {
+        return Err("The two readings disagree. Check the words before continuing.".into());
+    }
+    if let Some(old) = original {
+        if a.named_window() != b.named_window() || revised.as_ref() != Some(&old) {
+            return Err("I heard two different commands. Nothing was run.".into());
+        }
+    } else if a.launch_intent() && !matches!(revised.as_deref(),
+        Some([Action::Launch {..} | Action::Installed {..} | Action::Browse {..} | Action::Browser {..} | Action::Switch {..}])) {
+        return Err("I couldn’t confirm the app or website. No window was changed.".into());
+    }
+    Ok(second.to_string())
+}
+
 fn single(p: &str) -> Option<Action> {
     let s = p.to_ascii_lowercase();
     let s = s
@@ -282,75 +348,142 @@ fn single(p: &str) -> Option<Action> {
     };
     Some(Action::Window { op })
 }
+const BROWSERS: &[(&str, &str)] = &[
+    ("brave browser", "Brave"), ("brave", "Brave"),
+    ("chrome browser", "Chrome"), ("google chrome", "Chrome"), ("chrome", "Chrome"),
+    ("microsoft edge", "Edge"), ("edge", "Edge"),
+    ("mozilla firefox", "Firefox"), ("firefox", "Firefox"), ("fire fox", "Firefox"),
+    ("my browser", "Browser"), ("the browser", "Browser"), ("browser", "Browser"),
+];
+
+const SITES: &[(&str, &str)] = &[
+    ("instagram", "www.instagram.com"), ("insta gram", "www.instagram.com"),
+    ("youtube", "www.youtube.com"), ("you tube", "www.youtube.com"),
+    ("github", "github.com"), ("git hub", "github.com"),
+    ("google", "www.google.com"), ("google maps", "maps.google.com"),
+    ("wikipedia", "www.wikipedia.org"), ("gmail", "mail.google.com"),
+    ("g mail", "mail.google.com"), ("google drive", "drive.google.com"),
+    ("google docs", "docs.google.com"), ("google classroom", "classroom.google.com"),
+    ("whatsapp web", "web.whatsapp.com"), ("whats app web", "web.whatsapp.com"),
+    ("linkedin", "www.linkedin.com"), ("linked in", "www.linkedin.com"),
+    ("facebook", "www.facebook.com"), ("reddit", "www.reddit.com"),
+    ("chatgpt", "chatgpt.com"), ("chat gpt", "chatgpt.com"),
+    ("chat g p t", "chatgpt.com"), ("canva", "www.canva.com"),
+    ("figma", "www.figma.com"), ("stackoverflow", "stackoverflow.com"),
+    ("stack overflow", "stackoverflow.com"), ("outlook", "outlook.live.com"),
+];
+
+pub fn routine(a: &Action) -> bool {
+    match a {
+        Action::Launch { .. } | Action::Installed { .. } | Action::Switch { .. } | Action::Focus { .. }
+        | Action::Inspect {} => true,
+        Action::Browse { url } | Action::Browser { url, .. } =>
+            SITES.iter().any(|(_, host)| url == &format!("https://{host}/")),
+        Action::Window {op} => op.instant(),
+        _ => false,
+    }
+}
+
+fn destination(name: &str, browser: &str) -> Result<Action> {
+    let lower = name.to_ascii_lowercase();
+    let url = if name.starts_with("https://") {
+        name.to_owned()
+    } else {
+        let host = SITES.iter().find(|(alias,_)| *alias == lower.as_str())
+            .map(|(_,host)| host.to_string()).unwrap_or_else(|| lower.replace(" dot ", "."));
+        if !host.contains('.') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+            return Err(format!("I couldn’t identify “{name}”. Give the site name or domain."));
+        }
+        format!("https://{host}/")
+    };
+    let action = if browser == "Browser" {
+        Action::Browse {url}
+    } else {
+        Action::Browser {app:browser.into(), url}
+    };
+    action.validate()?;
+    Ok(action)
+}
+
 fn web(s: &str, p: &str) -> Result<Option<Action>> {
-    for (word, browser) in [
-        ("google chrome", "Chrome"),
-        ("chrome", "Chrome"),
-        ("microsoft edge", "Edge"),
-        ("edge", "Edge"),
-        ("firefox", "Firefox"),
-        ("my browser", "Browser"),
-        ("the browser", "Browser"),
-        ("browser", "Browser"),
-    ] {
-        for verb in ["open", "launch", "start"] {
-            let prefix = format!("{verb} {word}");
-            if s == prefix {
-                return Ok(Some(Action::Browser {
-                    app: browser.into(),
-                    url: "https://www.google.com/".into(),
+    let mut browser = "Browser";
+    let mut words = p;
+    'suffix: for &(alias, app) in BROWSERS {
+        for prep in [" in ", " on ", " using ", " with ", " via "] {
+            if let Some(rest) = s.strip_suffix(&format!("{prep}{alias}")) {
+                words = p[..rest.len()].trim_end_matches([',',' ']);
+                browser = app;
+                break 'suffix;
+            }
+        }
+    }
+    let mut lower = words.to_ascii_lowercase();
+    for &(alias, app) in BROWSERS {
+        for lead in ["open ", "launch ", "start ", "in ", "using "] {
+            let prefix = format!("{lead}{alias}");
+            if lower == prefix && browser == "Browser" && lead != "in " && lead != "using " {
+                return Ok(Some(if app == "Browser" {
+                    destination("google", app)?
+                } else {
+                    Action::Launch {app:app.into()}
                 }));
             }
-            for join in [
-                " and search for ",
-                " and then search for ",
-                " then search for ",
-                " and look up ",
-                " and google ",
-            ] {
-                let lead = format!("{prefix}{join}");
-                if s.starts_with(&lead) {
-                    return search(browser, &p[lead.len()..]).map(Some);
+            for join in [" and then ", " then ", " and ", ", ", " "] {
+                let start = format!("{prefix}{join}");
+                if lower.starts_with(&start) {
+                    if browser != "Browser" && browser != app {
+                        return Err("Two different browsers were requested.".into());
+                    }
+                    words = &words[start.len()..];
+                    lower = words.to_ascii_lowercase();
+                    browser = app;
+                    break;
                 }
             }
         }
     }
-    for lead in [
-        "search for ",
-        "google ",
-        "look up ",
-        "search the web for ",
-        "search google for ",
-    ] {
-        if s.starts_with(lead) {
-            return search("Browser", &p[lead.len()..]).map(Some);
+    for lead in ["search for ", "google ", "look up ", "search the web for ", "search google for "] {
+        if lower.starts_with(lead) {
+            return search(browser, &words[lead.len()..]).map(Some);
         }
     }
-    for lead in ["open ", "go to ", "visit "] {
-        if let Some(name) = s.strip_prefix(lead) {
-            let host = match name {
-                "youtube" | "you tube" => "www.youtube.com",
-                "github" | "git hub" => "github.com",
-                "google" => "www.google.com",
-                "wikipedia" => "www.wikipedia.org",
-                _ => name,
-            };
-            let host = host.replace(" dot ", ".");
-            if host.contains('.')
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-            {
-                let a = Action::Browse {
-                    url: format!("https://{host}/"),
+    for lead in ["open ", "launch ", "start ", "go to ", "visit ", "take me to ", "bring up "] {
+        if let Some(name) = lower.strip_prefix(lead) {
+            if lead == "go to " && single(&lower).is_some() {return Ok(None);}
+            if browser == "Browser" {
+                let app = match name.trim_start_matches("the ") {
+                    "paint" | "microsoft paint" => Some("Paint"),
+                    "file explorer" | "explorer" | "windows explorer" => Some("File Explorer"),
+                    "vs code" | "v s code" | "visual studio code" => Some("VS Code"),
+                    "microsoft word" | "word" => Some("Word"),
+                    "excel" | "microsoft excel" => Some("Excel"),
+                    "powerpoint" | "power point" | "microsoft powerpoint" => Some("PowerPoint"),
+                    "spotify" => Some("Spotify"),
+                    "task manager" => Some("Task Manager"),
+                    "snipping tool" => Some("Snipping Tool"),
+                    _ => None,
                 };
-                a.validate()?;
-                return Ok(Some(a));
+                if let Some(app) = app {return Ok(Some(Action::Launch {app:app.into()}));}
+                if let Some(action) = quick(&format!("open {name}")) {
+                    if matches!(action,Action::Launch {..} | Action::Window {..}) {
+                        return Ok(Some(action));
+                    }
+                }
             }
+            if browser == "Browser" && matches!(lead, "open " | "launch " | "start " | "bring up ")
+                && !SITES.iter().any(|(alias,_)| *alias == name) && !name.contains(" dot ")
+                && crate::core::program_name(name) {
+                return Ok(Some(Action::Installed {app:name.to_string()}));
+            }
+            return destination(&words[lead.len()..], browser).map(Some);
         }
+    }
+    if browser != "Browser" {
+        return destination(words,browser).map(Some);
     }
     Ok(None)
 }
+
 fn search(app: &str, q: &str) -> Result<Action> {
     let q = q.trim();
     if q.is_empty() || q.len() > 500 {
@@ -645,6 +778,44 @@ mod tests {
         );
     }
     #[test]
+    fn launches_do_not_need_a_window_or_a_model() {
+        for phrase in ["open Instagram in Brave", "please open insta gram on brave browser",
+            "launch brave and then open Instagram", "in Brave, go to Instagram",
+            "open www.instagram.com using brave"] {
+            let action = routed(phrase);
+            assert_eq!(action,[Action::Browser{app:"Brave".into(),url:"https://www.instagram.com/".into()}],"{phrase}");
+            assert!(routine(&action[0]) && action[0].validate().is_ok());
+        }
+        for phrase in ["open brave", "open calculator", "start file explorer", "launch paint", "open vs code", "open note pad"] {
+            let action = routed(phrase);
+            assert!(matches!(action.as_slice(),[Action::Launch{..}]) && routine(&action[0]) && action[0].validate().is_ok(),"{phrase}");
+        }
+        assert_eq!(routed("open a new tab"),[window(NewTab)]);
+        assert_eq!(routed("go to the top"),[window(Top)]);
+        assert_eq!(Request::new("minimize the brave window").named_window(),Some((Minimize,"Brave")));
+    }
+    #[test]
+    fn no_window_fallback_for_unknown_launches() {
+        assert_eq!(routed("open Example Editor"), [Action::Installed {app:"example editor".into()}]);
+        for phrase in ["open instagram in unknown", "open in star gram in brave", "open file:///abc", "launch brave and close the window", "open Example and delete", "minimize unknown"] {
+            assert!(Request::new(phrase).direct().is_err(),"{phrase}");
+        }
+        for phrase in ["open https://example.org/path", "close the window", "click submit", "type hello", "search for cat videos"] {
+            assert!(!routine(&routed(phrase)[0]),"{phrase}");
+        }
+    }
+    #[test]
+    fn voice_rechecks_and_disagreement() {
+        assert!(Request::new("open in star gram in brave").needs_second_pass(false));
+        assert!(!Request::new("open instagram in brave").needs_second_pass(false));
+        assert!(Request::new("open instagram in brave").needs_second_pass(true));
+        assert!(reconcile("open in star gram in brave","Open Instagram in Brave.").is_ok());
+        assert!(reconcile("open in star gram in brave","minimize the window").is_err());
+        assert!(reconcile("open instagram in brave","open instagram in chrome").is_err());
+        assert!(reconcile("don't minimize", "minimize").is_err());
+        assert!(reconcile("scroll down in the background","scroll down").is_err());
+    }
+    #[test]
     fn descriptions_cannot_turn_highlights_into_clicks() {
         let labels = ["Back".into(), "Next".into(), "Next".into(), "Home".into()];
         let focus = |name: &str| Action::Focus { label: name.into() };
@@ -690,7 +861,7 @@ mod tests {
         }
         assert!(!menu.0.iter().any(|a| matches!(
             a,
-            Action::Launch { .. } | Action::Browser { .. } | Action::Type { .. }
+            Action::Launch { .. } | Action::Installed { .. } | Action::Browser { .. } | Action::Type { .. }
         )));
         let mut body = json!({"messages":[{},{"content":[]}]});
         menu.constrain(&mut body);

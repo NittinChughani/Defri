@@ -394,6 +394,12 @@ mod tests {
             spoken.to_lowercase().contains("calculator"),
             "Speech check: {spoken}"
         );
+        let browser_wav = std::path::PathBuf::from(std::env::var_os("DEFRI_TEST_WAV").unwrap()).with_extension("browser.wav");
+        let audio = std::fs::read(browser_wav).unwrap();
+        let start = audio.windows(4).position(|v| v==b"data").unwrap()+8;
+        let actual = rt.block_on(transcribe(root, STANDARD.encode(&audio[start..]), "en".into())).unwrap();
+        let routed = crate::route::Request::new(&actual).direct().unwrap_or_else(|e| panic!("{actual}: {e}"));
+        assert!(matches!(routed.as_deref(),Some([Action::Browser{app,url}]) if app=="Brave" && url=="https://www.instagram.com/"),"{actual}");
     }
     #[cfg(windows)]
     #[test]

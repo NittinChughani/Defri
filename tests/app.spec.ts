@@ -32,7 +32,15 @@ async function desktop(page: Page) {
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
             return "minimize the window";
-          if (cmd === "stream_audio") return "Open Calculator.";
+          if (cmd === "stream_audio") {
+            const retry = !!(window as any).unclear;
+            const text = retry
+              ? "open in star gram in brave"
+              : "Open Calculator.";
+            return data.end ? { text, retry } : text;
+          }
+          if (cmd === "transcribe" && (window as any).unclear)
+            return "open instagram in brave";
           if (cmd === "transcribe") throw Error("Unnecessary full turn");
           if (cmd === "plan") {
             if (data.prompt === "slow")
@@ -61,7 +69,19 @@ async function desktop(page: Page) {
                 name: "Editor",
               };
             if (!data.allow.launch) throw "Disabled in Permissions";
-            return { kind: "launch", app: "Calculator" };
+            if (data.prompt === "open instagram in brave")
+              return {
+                kind: "browser",
+                app: "Brave",
+                url: "https://www.instagram.com/",
+                instant: true,
+              };
+            if (/open calculator/i.test(data.prompt))
+              return { kind: "launch", app: "Calculator", instant: true };
+            return {
+              kind: "browse",
+              url: "https://github.com/NittinChughani/Defri",
+            };
           }
           if (
             cmd === "approve" &&
@@ -128,14 +148,13 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
   await expect(button(page, "Finish speaking")).toBeVisible();
-  // Let the synthetic microphone's pause finish the turn automatically.
-  await expect(button(page, "Approve once")).toBeVisible();
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  await expect(button(page, "Approve once")).toHaveCount(0);
   expect(
     await page.evaluate(() =>
       (window as any).streams.every((s: MediaStream) => !s.active),
     ),
   ).toBe(true);
-  expect(await count(page, "approve")).toBe(0);
   expect(await count(page, "transcribe")).toBe(0);
   const blocks = await page.evaluate(() =>
     (window as any).requests
@@ -149,8 +168,7 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
       .every((b: any) => !b.end && b.bytes > 0 && b.bytes <= 4096),
   ).toBe(true);
   expect(blocks.at(-1)).toEqual({ end: true, bytes: 0 });
-  await button(page, "Approve once").click();
-  await expect(page.getByText("Opened Calculator.")).toBeVisible();
+  await expect(button(page, "Keyboard")).toBeVisible();
   expect(await count(page, "approve")).toBe(1);
 });
 test("editing and stopping a delayed proposal never runs it", async ({
@@ -159,7 +177,7 @@ test("editing and stopping a delayed proposal never runs it", async ({
   await desktop(page);
   await keyboard(page);
   await button(page, "Assistant menu").click();
-  await button(page, "Launch an app").click();
+  await button(page, "Visit a website").click();
   await button(page, "Submit task").click();
   await button(page, "Edit").click();
   await page.getByLabel("Task", { exact: true }).fill("slow");
@@ -237,6 +255,7 @@ test("manual permissions persist and limit new requests", async ({ page }) => {
   await keyboard(page);
   await button(page, "Settings").click();
   await button(page, "Access").click();
+  await page.getByText("Individual permissions").click();
   await page.getByRole("switch", { name: "Launch app" }).click();
   await page.reload();
   await button(page, "Keyboard").click();
@@ -388,4 +407,45 @@ test("a failed English worker retries locally once and recovered actions require
         ).length,
     ),
   ).toBeGreaterThan(6400);
+});
+
+test("an unclear launch retries the same audio and opens the resolved site without window access", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    (window as any).unclear = true;
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  const turns = await page.evaluate(() =>
+    (window as any).requests.filter((r: any) =>
+      ["plan", "transcribe"].includes(r.cmd),
+    ),
+  );
+  expect(turns.map((r: any) => r.cmd)).toEqual(["transcribe", "plan"]);
+  expect(turns[0].data.first).toBe("open in star gram in brave");
+  expect(turns[1].data).toMatchObject({
+    prompt: "open instagram in brave",
+    target: null,
+    allow: { window: false },
+  });
+  await expect(button(page, "Approve once")).toHaveCount(0);
+});
+test("full setup hides download management and respects manual review", async ({
+  page,
+}) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Settings").click();
+  await expect(button(page, "Downloads")).toHaveCount(0);
+  await button(page, "Access").click();
+  await page.getByRole("switch", { name: "Instant actions" }).click();
+  await button(page, "Done").click();
+  await typeRequest(page, "open instagram in brave");
+  await expect(page.locator(".detail")).toContainText("Brave");
+  await expect(button(page, "Approve once")).toBeVisible();
+  expect(await count(page, "approve")).toBe(0);
 });

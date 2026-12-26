@@ -13,16 +13,18 @@ Review the microphone, window access and spoken reply choices. Open the settings
 
 ## Control the active app
 
-Enable **Window access**, switch to the app you want to control and press **Ctrl + Shift + Space**. Say “Minimize the window” and pause. Defri checks the target and shows the result briefly in the bar. To review even reversible actions first, disable **Instant window actions**. If **Guide only** is on, say “turn off guide mode” and repeat the request. Changing modes never grants a permission.
+Enable **Window access**, switch to the app you want to control and press **Ctrl + Shift + Space**. Say “Minimize the window” and pause. Defri checks the target and shows the result briefly in the bar. To review every action first, disable **Instant actions**. Defri remembers the external window when its bar gets focus. If Windows supplies no previous window and Defri has focus, it checks the frontmost eligible window behind the bar. You can also name a supported app directly. If **Guide only** is on, say “turn off guide mode” and repeat the request. Changing modes never grants a permission.
 
 | Say | Behavior |
 | --- | --- |
+| “Open Instagram in Brave” | Start Brave with the Instagram homepage, even if no window is active. |
+| “Minimize Brave” | Target the frontmost matching Brave window. |
 | “Minimize the window”, “Maximize this window” | Change and verify the window state. |
 | “Restore the window” | Restore the last window minimized by Defri if still minimized, otherwise restore the active window. |
 | “Snap left”, “Snap right”, “Center the window” | Position the window in the current monitor’s work area. |
 | “Scroll down”, “Scroll up” | Send a wheel request to the visible center of the window. Some apps handle scrolling differently. |
-| “Switch to Chrome” | Activate an existing Chrome, Firefox, Edge, Notepad or Calculator window by name. If several match, attach one first. |
-| “New tab”, “Next tab”, “Previous tab” | Send a shortcut to Chrome, Edge or Firefox. |
+| “Switch to Chrome” | Activate an existing Chrome, Brave, Firefox, Edge, Notepad or Calculator window by name. If several match, the topmost one wins. If none are open, launch the app with launch permission. |
+| “New tab”, “Next tab”, “Previous tab” | Send a shortcut to Chrome, Brave, Edge or Firefox. |
 | “Go back”, “Go forward”, “Close the window” | Review the destination before continuing. |
 | “Make this window smaller”, “Put it on the left and scroll down” | Resize or run a short sequence in one window. |
 | “A little more” | Repeat a scroll in the same window within 20 seconds. |
@@ -42,13 +44,13 @@ Say “scroll down in the background” or “in the background click Back” fo
 | Settings | Change preferences, disable the microphone or quit. |
 | Esc during a task or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
 
-Launch requests such as “Open Calculator”, clicks, typing and file creation require review. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
+Direct launches, familiar homepages, inspection, highlighting and reversible window controls run immediately when permitted. Other addresses, web searches, clicks, typing, file creation and proposed model actions require review. Unsupported launch requests stop before the window planner. Defri looks in standard installation folders for browsers, VS Code, Word, Excel, PowerPoint and Spotify. For other programs, Defri looks for one exact Start menu shortcut name pointing to an executable inside a standard Programs directory. It ignores shortcuts with arguments and never sends speech to a shell. Custom locations and some Store versions may be unavailable. A successful launch indicates dispatch, not that a website loaded. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
 
 For “click View then click Zoom”, approve the first click. Defri reads the controls again and looks for a unique, enabled Zoom control before offering the next review. Each click has its own approval. A new window, changed title, ambiguous match or missing control stops the sequence. Defri cannot roll back earlier steps. Browser keystrokes, scrolling and control invocation confirm dispatch, not the resulting page content.
 
 ## Speech and downloads
 
-English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 320 ms or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Recovered actions require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
+English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 384 ms (longer after incomplete phrases) or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Uncertain words and unmatched instructions can trigger a second local recognition pass. Conflicting recognized commands stop before execution. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Actions recovered from worker failure require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
 
 | Included model | Approximate size | Use |
 | --- | ---: | --- |
@@ -60,7 +62,7 @@ The build fetches the three models over HTTPS and verifies pinned SHA-256 digest
 
 ## Window guidance
 
-With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Select a half-window crop to restrict the image and OCR input. Cropped requests omit the separate control list. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
+With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Brave, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Select a half-window crop to restrict the image and OCR input. Cropped requests omit the separate control list. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
 
 - **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval. When a description does not match a label in an attached window, Defri can use the model to suggest an available label for the requested click or highlight. Check the proposed label before approving.
 - **Watch for changes** samples a reduced copy of the selected client area twice per second for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.

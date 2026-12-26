@@ -49,6 +49,7 @@ const titles = {
   window: "Window control",
   switch: "Switch to app",
   launch: "Launch app",
+  installed: "Open installed app",
   browse: "Open website",
   browser: "Open in browser",
   type: "Type in blank Notepad",
@@ -108,13 +109,13 @@ const defaults = {
 };
 const commands = [
   ["Launch an app", "Open Calculator"],
+  ["Write a note", "Take a note Call home tomorrow."],
   ["Window controls", "Minimize the window"],
   ["Restore a window", "Restore the window"],
   ["Arrange windows", "Snap left"],
   ["Scroll a page", "Scroll down"],
   ["Switch browser tabs", "Next tab"],
   ["Switch to an open app", "Switch to Chrome"],
-  ["Write a note", "Take a note Call home tomorrow."],
   ["Visit a website", "Open https://github.com/NittinChughani/Defri"],
   ["See available controls", "Inspect window"],
   ["Highlight a button", "Highlight Back"],
@@ -483,17 +484,16 @@ function App() {
         void done("Guidance", action.text!, now, true);
         return;
       }
-      if (
-        (action.kind === "window" || action.kind === "switch") &&
-        action.instant &&
-        !recovered &&
-        prefs.instant
-      ) {
+      if (action.instant && !recovered && prefs.instant) {
         const detail = await invoke<string>("approve", {
           id: token,
           speed: prefs.motion ? prefs.speed : 0,
         });
         if (now !== seq.current) return;
+        if (action.kind === "inspect" || action.kind === "focus") {
+          void done(titles[action.kind], detail, now);
+          return;
+        }
         history((h) =>
           [{ title: detail, detail: value, time: Date.now() }, ...h].slice(
             0,
@@ -577,8 +577,13 @@ function App() {
         cancel();
         return;
       }
+      let partial = "";
       rec.current = record({
         hold,
+        unfinished: () =>
+          /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch)$/i.test(
+            partial,
+          ),
         meter: (v) => root.current?.style.setProperty("--level", String(v)),
         chunk: streaming
           ? (audio) => {
@@ -590,7 +595,10 @@ function App() {
                     audio,
                     end: false,
                   });
-                  if (now === seq.current && caption) write(caption);
+                  if (now === seq.current && caption) {
+                    partial = caption;
+                    write(caption);
+                  }
                 })
                 .catch((e) => {
                   if (now !== seq.current) return;
@@ -611,26 +619,34 @@ function App() {
             await pending;
             if (now !== seq.current) return;
             let phrase = "";
+            let retry = false;
             if (streaming && !streamFailed) {
               try {
-                phrase = await invoke<string>("stream_audio", {
-                  id: token,
-                  audio: "",
-                  end: true,
-                });
+                const final = await invoke<{ text: string; retry: boolean }>(
+                  "stream_audio",
+                  {
+                    id: token,
+                    audio: "",
+                    end: true,
+                  },
+                );
+                phrase = final.text;
+                retry = final.retry && !!packs[0];
+                if (retry) write(phrase);
               } catch (e) {
                 // A silent turn is not a signal to guess with another model.
                 if (!packs[0] || String(e).includes("didn’t catch")) throw e;
                 streamFailed = true;
               }
             }
-            if (!streaming || streamFailed) {
+            if (!streaming || streamFailed || retry) {
               if (now !== seq.current) return;
               say("Recognizing speech");
               view("waiting");
               phrase = await invoke<string>("transcribe", {
                 id: token,
                 audio: audio(),
+                first: retry ? phrase : null,
                 language: prefs.language,
               });
             }
@@ -852,7 +868,12 @@ function App() {
         {icon}
       </div>
       <div className="tabs">
-        {["Voice", "Access", "Display", "Downloads"].map((t) => (
+        {[
+          "Voice",
+          "Access",
+          "Display",
+          ...(packs.some((p) => !p) ? ["Downloads"] : []),
+        ].map((t) => (
           <button
             key={t}
             aria-pressed={tab === t}
@@ -877,7 +898,7 @@ function App() {
               )}
               {row(
                 "Speech language",
-                "English streams live. Other languages use a pack.",
+                "English streams live. All audio stays on this PC.",
                 <select
                   aria-label="Speech language"
                   value={prefs.language}
@@ -930,36 +951,36 @@ function App() {
                 sw("window", "Window access"),
               )}
               {row(
-                "Instant window actions",
-                "Move, resize, scroll and switch tabs without review.",
-                sw("instant", "Instant window actions"),
-              )}
-              {row(
-                "Guide only",
-                "Answer questions without proposing actions.",
-                sw("guide", "Guide only"),
-              )}
-              {(["launch", "browse", "note", "type", "click"] as const).map(
-                (k) => (
-                  <React.Fragment key={k}>
-                    {row(
-                      titles[k],
-                      "",
-                      <Toggle
-                        label={titles[k]}
-                        value={prefs.allow[k]}
-                        onChange={(v) =>
-                          patch({ allow: { ...prefs.allow, [k]: v } })
-                        }
-                      />,
-                    )}
-                  </React.Fragment>
-                ),
+                "Instant actions",
+                "Open apps and familiar sites, move windows and scroll.",
+                sw("instant", "Instant actions"),
               )}
             </section>
+            <details>
+              <summary>Individual permissions</summary>
+              <section>
+                {(["launch", "browse", "note", "type", "click"] as const).map(
+                  (k) => (
+                    <React.Fragment key={k}>
+                      {row(
+                        titles[k],
+                        "",
+                        <Toggle
+                          label={titles[k]}
+                          value={prefs.allow[k]}
+                          onChange={(v) =>
+                            patch({ allow: { ...prefs.allow, [k]: v } })
+                          }
+                        />,
+                      )}
+                    </React.Fragment>
+                  ),
+                )}
+              </section>
+            </details>
             <p className="caption">
-              Closing, history navigation, launches, clicks and writes require
-              review. Stop a task with Ctrl + Shift + F12.
+              Defri asks before closing windows, clicking, writing or running a
+              suggested plan. Press Esc to stop.
             </p>
           </>
         ) : tab === "Downloads" ? (
@@ -1065,13 +1086,6 @@ function App() {
                 <StopCircle />,
               )}
             </section>
-            <p className="caption">
-              {hw
-                ? hw.cpu + " · " + Math.round(hw.ram / 1073741824) + " GB RAM"
-                : "Windows desktop"}
-              <br />
-              Defri 0.4 · Offline voice controls
-            </p>
           </>
         )}
       </div>

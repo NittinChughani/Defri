@@ -94,9 +94,9 @@ try {
     $bar = Find-DefriElement "Keyboard" -Button
     if ($bar.Current.BoundingRectangle.Top -gt 140) { throw "Assistant did not dock at the top" }
     Invoke-DefriButton "Assistant menu"
-    Invoke-DefriButton "Launch an app"
+    Invoke-DefriButton "Write a note"
     Invoke-DefriButton "Submit task"
-    $null = Find-DefriElement "Approve once" -Button
+    $null = Find-DefriElement "Choose folder" -Button
     Invoke-DefriButton "Edit"
     $null = Find-DefriElement "Task"
     Write-Output "Verified the installed app, permissions, top bar and action review."
