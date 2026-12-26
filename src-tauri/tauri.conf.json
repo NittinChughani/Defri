@@ -1,0 +1,33 @@
+{
+  "productName": "Defri",
+  "version": "0.1.0",
+  "identifier": "com.nittinchughani.defri",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Defri",
+        "width": 1100,
+        "height": 760,
+        "minWidth": 730,
+        "minHeight": 565,
+        "center": true,
+        "backgroundColor": "#0c0e13"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"]
+  }
+}

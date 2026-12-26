@@ -1,0 +1,254 @@
+// The model can propose data only. Only these variants reach the executor.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Action {
+    Launch { app: String },
+    Browse { url: String },
+    Note { name: String, text: String },
+    Inspect {},
+    Click { label: String },
+    Type { text: String },
+    Answer { text: String },
+}
+#[derive(Debug, Deserialize)]
+pub struct Permissions {
+    pub inspect: bool,
+    launch: bool,
+    browse: bool,
+    note: bool,
+    click: bool,
+    r#type: bool,
+}
+impl Permissions {
+    pub fn check(&self, action: &Action) -> Result<()> {
+        let allowed = match action {
+            Action::Answer { .. } => true,
+            Action::Launch { .. } => self.launch,
+            Action::Browse { .. } => self.browse,
+            Action::Note { .. } => self.note,
+            Action::Inspect {} => self.inspect,
+            Action::Click { .. } => self.inspect && self.click,
+            Action::Type { .. } => self.inspect && self.r#type,
+        };
+        allowed
+            .then_some(())
+            .ok_or("This action is disabled in Permissions.".into())
+    }
+}
+impl Action {
+    pub fn validate(&self) -> Result<()> {
+        let plain = |s: &str, n: usize| {
+            !s.trim().is_empty()
+                && s.len() <= n
+                && !s.chars().any(|c| {
+                    c.is_control() && !matches!(c, '\r' | '\n' | '\t')
+                        || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+        };
+        let valid = match self {
+            Self::Launch { app } => matches!(app.as_str(), "Notepad" | "Calculator" | "Settings"),
+            Self::Browse { url } => safe_site(url),
+            Self::Note { name, text } => safe_name(name) && plain(text, 16000),
+            Self::Inspect {} => true,
+            Self::Click { label } => plain(label, 180) && !label.chars().any(char::is_control),
+            Self::Type { text } => plain(text, 4000),
+            Self::Answer { text } => plain(text, 24000),
+        };
+        valid.then_some(()).ok_or(
+            "Unsupported action or unsafe input. Check the file name, website or text.".into(),
+        )
+    }
+}
+fn safe_site(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host.contains('.')
+        && host.len() <= 253
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|part| part.bytes().all(|b| b.is_ascii_alphabetic()))
+        && s.len() < 2048
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#%=&+".contains(&b))
+}
+fn safe_name(s: &str) -> bool {
+    let Some(stem) = s.strip_suffix(".txt") else {
+        return false;
+    };
+    let upper = stem.to_ascii_uppercase();
+    !stem.is_empty()
+        && stem.trim() == stem
+        && stem.len() <= 80
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" -_".contains(&b))
+        && !matches!(upper.as_str(), "AUX" | "CON" | "PRN" | "NUL")
+        && !(upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+}
+pub fn quick(prompt: &str) -> Option<Action> {
+    let p = prompt.trim();
+    let lower = p.to_ascii_lowercase();
+    for app in ["Notepad", "Calculator", "Settings"] {
+        if lower == format!("open {}", app.to_ascii_lowercase()) {
+            return Some(Action::Launch { app: app.into() });
+        }
+    }
+    if lower.starts_with("open https://") {
+        return Some(Action::Browse { url: p[5..].into() });
+    }
+    if lower.starts_with("click ") {
+        return Some(Action::Click {
+            label: p[6..].into(),
+        });
+    }
+    if lower.starts_with("type ") {
+        return Some(Action::Type {
+            text: p[5..].into(),
+        });
+    }
+    if lower == "inspect window" {
+        return Some(Action::Inspect {});
+    }
+    if lower.starts_with("note ") {
+        let (name, text) = p[5..].split_once(':')?;
+        return Some(Action::Note {
+            name: name.trim().into(),
+            text: text.trim().into(),
+        });
+    }
+    None
+}
+pub fn save_new(dir: &Path, name: &str, text: &str) -> Result<std::path::PathBuf> {
+    if !safe_name(name) || !dir.is_absolute() || !dir.is_dir() {
+        return Err("Choose a folder and a simple .txt file name.".into());
+    }
+    let path = dir.join(name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            format!("Could not create {name}. Existing files are never overwritten. {e}")
+        })?;
+    file.write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Write failed. Check for a partial file. {e}"))?;
+    drop(file);
+    if fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
+        return Err("Could not verify the saved text.".into());
+    }
+    Ok(path)
+}
+#[derive(Default)]
+pub struct Gate(AtomicU64);
+impl Gate {
+    pub fn start(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    pub fn check(&self, id: u64) -> Result<()> {
+        if id == self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("Stopped".into())
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permission_boundary() {
+        let permissions:Permissions=serde_json::from_str(r#"{"launch":true,"note":true,"browse":false,"inspect":false,"type":true,"click":true}"#).unwrap();
+        for cmd in [
+            "Click Back",
+            "Type text",
+            "Inspect window",
+            "Open https://example.org",
+        ] {
+            assert!(permissions.check(&quick(cmd).unwrap()).is_err());
+        }
+        assert!(permissions.check(&quick("Open Notepad").unwrap()).is_ok());
+    }
+    #[test]
+    fn limits() {
+        for name in [
+            "../note.txt",
+            "con.txt",
+            "NUL.txt",
+            "COM1.txt",
+            "a:b.txt",
+            "evil.exe",
+            "a.b.txt",
+            " .txt",
+        ] {
+            assert!(!safe_name(name))
+        }
+    }
+    #[test]
+    fn domains() {
+        for url in [
+            "javascript:hello",
+            "https://user@abc.com",
+            "https://127.0.0.1",
+            "https://example.com/\n",
+            "file:///x",
+            "https://bad.org\\x",
+            "https://example.com/ --run",
+        ] {
+            assert!(!safe_site(url))
+        }
+        assert!(safe_site("https://github.com/NittinChughani/Defri"))
+    }
+    #[test]
+    fn reject_other_tools() {
+        assert!(serde_json::from_str::<Action>(r#"{"kind":"exec","command":"foo"}"#).is_err());
+        assert!(serde_json::from_str::<Action>(r#"{"kind":"inspect","extra":1}"#).is_err());
+        assert!(Action::Launch {
+            app: "Shell".into()
+        }
+        .validate()
+        .is_err())
+    }
+    #[test]
+    fn cancel() {
+        let gate = Gate::default();
+        let a = gate.start();
+        let b = gate.start();
+        assert!(gate.check(a).is_err());
+        assert!(gate.check(b).is_ok())
+    }
+    #[test]
+    fn round_trip() {
+        let root = std::env::temp_dir().join(format!("defri-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let Action::Note { name, text } = quick("Note Intro.txt: Hello: Defri").unwrap() else {
+            panic!()
+        };
+        let path = save_new(&root, &name, &text).unwrap();
+        assert!(save_new(&root, &name, "replace").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Hello: Defri");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
