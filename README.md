@@ -1,58 +1,45 @@
-<p align="center"><img src="public/touch.png" width="96" alt=""></p>
+<p align="center"><img src="public/touch.png" alt="" width="85"></p>
 <h1 align="center">Defri</h1>
-<p align="center">A desktop assistant for Windows. Ask for guidance or review a task before it runs.</p>
+<p align="center">A voice assistant for Windows that stays at the top of your screen.</p>
+<p align="center"><img src="docs/home.png" alt="Defri at rest"><br><img src="docs/listening.png" alt="The listening indicator and waveform"></p>
 
-![Defri in dark mode with quick commands and the window attachment control](docs/home.png)
+## Install
 
-## Try the Windows build
+Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The installer bundles the local speech, language and vision models. It can install the Microsoft WebView2 runtime if missing, which may need a network connection. No model manager, keys or account are needed to use Defri.
 
-Open the latest successful [Desktop workflow](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml) for the main branch. Sign in to GitHub, download **Defri Windows** under Artifacts, and extract it. Use the setup executable under `bundle/nsis` or launch `defri.exe` on a PC with the Microsoft Edge WebView2 runtime. These are unsigned development builds for Windows x64.
+## First launch
 
-Start with **Create a note**. Replace the sample sentence, press Enter and check the filename and text. Choose a folder to create a new UTF-8 file. Defri reads it back to verify the contents and asks Notepad to open it. Existing files are left alone.
+Review the microphone, window access and spoken reply choices. Open the settings icon to configure recognition, shortcuts, permissions, appearance and motion before starting. **Allow** tests the microphone and immediately releases it. You can also continue with keyboard only. Later launches open the bar directly.
 
-## What works without a model
-
-In **Control**, use any of the following commands. You can edit each example before sending. Defri reviews one action at a time.
-
-| Example | What happens after approval |
+| Control | What it does |
 | --- | --- |
-| `Open Calculator` | Starts Calculator. You can also open Notepad or Settings. |
-| `Open https://example.org` | Asks your default browser to open an HTTPS address. |
-| `Note Intro.txt: Hello from Defri` | Asks for a folder, creates the file and verifies its contents. |
-| `Inspect window` | Lists visible control names exposed through Windows UI Automation. |
-| `Click Back` | Invokes a single matching control in the attached window. |
-| `Type Hello` | Enters text into a blank, focused Notepad editor and checks the result. |
+| Waveform or Ctrl + Shift + Space | Start a voice turn. Pause to finish or press again. Hold mode listens until the shortcut is released. |
+| Defri icon | Open examples, recent activity, Guide only or a hands-free session. |
+| Monitor | Choose a window. Press again to disconnect. |
+| Keyboard | Type or correct one request. |
+| Settings | Change preferences, disable the microphone or quit. |
+| Esc in Defri or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
 
-For the last three tasks, choose **Attach window** first. Supported targets are Notepad, Calculator, Edge, Firefox and Chrome. Availability depends on the Windows version and the controls exposed by the application. Restore minimized windows before attaching. Inspect a window to find button names, then attach it again to request a click. A click can submit data or change settings, so check the window and label carefully.
+Try saying “Open Calculator”, “Take a note Call home tomorrow” or “How do I take a screenshot?” Review each proposed action before approving it. Use **Correct** to replace a proposal by voice. **Guide only** gives answers without executing actions. The assistant can make mistakes. Read the preview, especially for clicks and links.
 
-## Local guidance
+Speech input supports English, Urdu and automatic detection. Accuracy varies with accents, background noise and hardware. Spoken output uses the default Windows voice. The bar shows partial captions for longer requests and stops at a pause or after 28 seconds. Hands-free listens again after an answer. Silence, an action review, an error or stopping the session ends the loop.
 
-1. Install [Ollama for Windows](https://ollama.com/download/windows) separately. Download a local model in Ollama and leave it running. Choose a vision model for snapshots.
-2. Open **Models** in Defri and choose **Refresh**. Check available memory and select an installed model.
-3. Choose **Guide** to ask a question. Choose **Control** to request a supported action in natural language. Review all proposed text, links and controls before approving.
+## Window guidance
 
-Defri sends model requests to `127.0.0.1:11434`, with proxies and redirects disabled. It filters out models marked as remote or cloud. Only use a trusted local service. The service has its own processing and retention settings. Website visits and actions in other applications can use the network.
+With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
 
-## Privacy and shortcuts
+- **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval.
+- **Watch for changes** samples a reduced copy of the selected client area every two seconds for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.
+- **Type Hello** targets an empty Notepad editor. **Note Intro.txt: Hello** creates and verifies a new file in a chosen folder before asking Notepad to open it. Existing files are preserved.
 
-- Window access is opt-in per task. A model request with a window attached includes visible control labels. **Include a snapshot** also sends one image of that window's client area. Review the whole window for sensitive details first. Some protected or accelerated windows may return blank images.
-- Defri stores preferences on this device. The last 25 results stay in memory until you clear Sessions or exit. Defri does not save screen images to disk. Files you create remain in the chosen folder.
-- **Ctrl + Shift + Space** brings up the floating window. **Ctrl + Shift + F12** stops pending work. Check **Settings → Keyboard shortcuts** if another app already uses either shortcut.
-- **Enter** submits, **Shift + Enter** inserts a new line and **Esc** cancels a pending action inside Defri. Stopping cannot undo an action already sent. Check the destination before retrying interrupted input.
+## Local processing
+
+Defri pipes audio in memory to a bundled recognizer. Free-form requests launch a local inference process with a temporary authenticated loopback connection. Helpers terminate after the request or cancellation. Quick commands skip language model loading. Defri stores preferences locally and keeps up to 25 results in memory. It does not save audio or snapshots. Websites and external apps can use the network.
 
 ## Development
 
-Phase 1 targets Windows x64. The desktop host uses Rust, Tauri 2, Windows UI Automation and Win32. The interface uses React, TypeScript and Vite. Voice, continuous screen guidance, multi-step workflows and macOS support are outside this build.
+Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`.
 
-For a native build, install Node.js 24, stable Rust with the MSVC toolchain, Visual Studio C++ build tools, Windows SDK and WebView2. From the repository root, install dependencies with `npm ci`. Use `npm run tauri -- dev` during development or `npm run tauri -- build --bundles nsis` to package the application.
+The browser preview from `npm run dev` has no desktop access. Use `npm run build` for type checking, `npx playwright install chromium` and `npm test` for browser tests, and `cargo test --locked --manifest-path src-tauri/Cargo.toml` for Rust tests. The Windows workflow adds generated speech, live local model requests, installation checks and Windows UI Automation.
 
-| Check | Scope |
-| --- | --- |
-| `npm run build` | Type checking and production assets |
-| `npx playwright install chromium` followed by `npm test` | Browser preview and simulated desktop bridge |
-| `cargo test --locked --manifest-path src-tauri/Cargo.toml` | Command validation, permissions, cancellation, file handling and a temporary local model service. Windows also checks native paths, capture and stale targets. |
-| `tests/windows.ps1` | Windows workflow check of the packaged app's review and floating mode |
-
-The standalone browser preview from `npm run dev` cannot control the desktop. Before distributing a build, check real editor focus, browser accessibility, hotkey conflicts and model performance on the target PC.
-
-[License](LICENSE) · [Inter font license](docs/Inter-LICENSE.txt)
+[MIT license](LICENSE) · [Runtime and model notices](docs/Runtime.txt) · [Inter](docs/Inter-LICENSE.txt)

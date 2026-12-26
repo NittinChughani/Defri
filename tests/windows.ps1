@@ -3,7 +3,16 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--force-renderer-accessibility"
-$process = Start-Process -FilePath "$PSScriptRoot/../src-tauri/target/release/defri.exe" -PassThru
+$setup = Get-ChildItem "$PSScriptRoot/../src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+$install = Join-Path $env:RUNNER_TEMP "DefriInstalled"
+$installer = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$install" -Wait -PassThru
+if ($installer.ExitCode -ne 0) { throw "Installation failed" }
+foreach ($file in @("speech/multi.bin","speech/whisper-cli.exe","vision/model.gguf","vision/llama-server.exe","vision/projector.gguf")) {
+    $copy = Get-FileHash "$install/runtime/$file"
+    $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
+    if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }
+}
+$process = Start-Process -FilePath "$install/defri.exe" -PassThru
 function Find-DefriElement([string]$label, [switch]$Button) {
     Write-Output "Waiting for $label" | Out-Host
     $condition = [System.Windows.Automation.PropertyCondition]::new(
@@ -47,14 +56,18 @@ function Invoke-DefriButton([string]$label) {
     Start-Sleep -Milliseconds 550
 }
 try {
-    Invoke-DefriButton "Launch Calculator"
+    Invoke-DefriButton "Settings"
+    Invoke-DefriButton "Done"
+    Invoke-DefriButton "Continue with keyboard only"
+    $bar = Find-DefriElement "Keyboard" -Button
+    if ($bar.Current.BoundingRectangle.Top -gt 140) { throw "Assistant did not dock at the top" }
+    Invoke-DefriButton "Assistant menu"
+    Invoke-DefriButton "Launch an app"
     Invoke-DefriButton "Submit task"
     $null = Find-DefriElement "Approve once" -Button
     Invoke-DefriButton "Edit"
     $null = Find-DefriElement "Task"
-    Invoke-DefriButton "Floating mode"
-    $null = Find-DefriElement "Expand" -Button
-    Write-Output "Verified the release WebView, Rust command review and floating window."
+    Write-Output "Verified the installed app, permissions, top bar and action review."
 } finally {
     if (-not $process.HasExited) {
         $null = $process.CloseMainWindow()

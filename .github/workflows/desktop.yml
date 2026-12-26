@@ -34,6 +34,18 @@ jobs:
         env:
           DEFRI_TEST_WAV: ${{ runner.temp }}/voice.wav
         run: cargo test --locked --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
+      - name: Build the all-in-one setup
+        run: npm run tauri -- build --bundles nsis --config src-tauri/production.json
+      - name: Install and check Defri
+        shell: powershell
+        run: ./tests/windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Defri Windows
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
   interface:
     runs-on: ubuntu-latest
     timeout-minutes: 12

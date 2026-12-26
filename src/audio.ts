@@ -1,0 +1,121 @@
+// Microphone access is limited to a permission check or a visible listening turn.
+export async function microphone() {
+  if (!navigator.mediaDevices?.getUserMedia)
+    throw Error("Microphone access requires the Windows app.");
+  return navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+}
+export function release(stream: MediaStream) {
+  stream.getTracks().forEach((track) => track.stop());
+}
+function encode(samples: Int16Array, n: number) {
+  const bytes = new Uint8Array(samples.buffer, 0, n * 2);
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 16384)
+    text += String.fromCharCode(...bytes.subarray(i, i + 16384));
+  return btoa(text);
+}
+export type Recorder = { stop: () => void; cancel: () => void };
+type Events = {
+  meter: (peak: number) => void;
+  partial: (audio: string) => void;
+  done: (audio: string) => void;
+  error: (message: string) => void;
+};
+export function record(events: Events): Recorder {
+  let closed = false,
+    stream: MediaStream | undefined,
+    ctx: AudioContext | undefined,
+    node: AudioWorkletNode | undefined;
+  let size = 0,
+    voice = 0,
+    quiet = 0,
+    next = 48000,
+    noise = 0.002;
+  const pcm = new Int16Array(16000 * 28);
+  const timeout = window.setTimeout(() => finish(), 31000);
+  function dispose() {
+    closed = true;
+    window.clearTimeout(timeout);
+    if (stream) release(stream);
+    if (node) {
+      node.port.onmessage = null;
+      node.disconnect();
+    }
+    if (ctx) void ctx.close();
+  }
+  function finish() {
+    if (closed) return;
+    dispose();
+    if (voice < 3)
+      events.error("I didn’t catch that. Check the microphone and try again.");
+    else events.done(encode(pcm, size));
+  }
+  async function start() {
+    try {
+      ctx = new AudioContext({ sampleRate: 16000 });
+      await ctx.resume();
+      if (closed) return;
+      stream = await microphone();
+      if (closed) {
+        release(stream);
+        return;
+      }
+      stream.getAudioTracks()[0].onended = () => {
+        if (!closed) {
+          dispose();
+          events.error("Microphone disconnected.");
+        }
+      };
+      await ctx.audioWorklet.addModule("/pcm.js");
+      if (closed) return;
+      node = new AudioWorkletNode(ctx, "defri-input");
+      node.port.onmessage = ({ data }: { data: Int16Array }) => {
+        if (closed) return;
+        let sum = 0;
+        for (const x of data) sum += x * x;
+        const rms = Math.sqrt(sum / data.length) / 32768;
+        events.meter(Math.min(1, rms * 12));
+        if (rms > Math.max(0.009, noise * 2.5)) {
+          voice++;
+          quiet = 0;
+        } else {
+          quiet++;
+          noise = 0.96 * noise + 0.04 * rms;
+        }
+        if (size + data.length > pcm.length) {
+          finish();
+          return;
+        }
+        pcm.set(data, size);
+        size += data.length;
+        if ((quiet > 16 && voice >= 3) || (voice < 3 && size >= 160000)) {
+          finish();
+          return;
+        }
+        if (voice >= 3 && size >= next) {
+          next += 64000;
+          events.partial(encode(pcm, size));
+        }
+      };
+      ctx.createMediaStreamSource(stream).connect(node);
+      node.connect(ctx.destination);
+    } catch {
+      if (!closed) {
+        dispose();
+        events.error(
+          "Microphone unavailable. Check Windows privacy settings, then retry.",
+        );
+      }
+    }
+  }
+  void start();
+  return { stop: finish, cancel: dispose };
+}

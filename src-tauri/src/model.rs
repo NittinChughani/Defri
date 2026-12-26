@@ -102,6 +102,10 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
             "4",
             "-l",
             &language,
+            // A distinct output stem enables the stdout callback for pipe input.
+            // No file output flag is used, so neither audio nor text is persisted.
+            "-of",
+            "caption",
             "-f",
             "-",
         ])
@@ -119,6 +123,11 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
     .await
     .map_err(|_| "Speech recognition timed out.")?
     .map_err(err)?;
+    #[cfg(test)]
+    eprintln!(
+        "Recognizer output: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     if !output.status.success() {
         return Err(format!("Speech engine could not start ({})", output.status));
     }
@@ -179,6 +188,8 @@ pub async fn infer(
     let key = STANDARD.encode(&rnd[..30]);
     let alias = STANDARD.encode(&rnd[30..]);
     let mut cmd = command(&dir, "llama-server.exe");
+    #[cfg(test)]
+    cmd.stderr(Stdio::inherit());
     cmd.args([
         "-m",
         "model.gguf",
@@ -323,6 +334,18 @@ mod tests {
             spoken.to_lowercase().contains("calculator"),
             "Speech check: {spoken}"
         );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn local_text_and_vision() {
+        if std::env::var_os("DEFRI_TEST_WAV").is_none() {
+            return;
+        }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let act = rt
             .block_on(infer(
                 root.clone(),
