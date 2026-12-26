@@ -1,5 +1,6 @@
-"""Build-only Windows x64 resources. No download code ships in Defri."""
+"""Verify all Windows resources for integration tests and offline packaging."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,20 +12,34 @@ ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "src-tauri/runtime"
 CACHE = Path(os.environ.get("DEFRI_CACHE", Path.home() / ".defri-build"))
 GH = "https://github.com/ggml-org"
-HF = "https://huggingface.co"
-VISION = HF + "/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/"
 FILES = {
     "speech.zip": (GH + "/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip",
                    "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a"),
     "vision.zip": (GH + "/llama.cpp/releases/download/b13718/llama-b13718-bin-win-cpu-x64.zip",
                    "ca89c205048e38ec40f2408b8b9d1b5092db20c12e1ad4c71596c2c6f96a5c78"),
-    "speech/multi.bin": (HF + "/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
-                           "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"),
-    "vision/model.gguf": (VISION + "Qwen3.5-0.8B-Q4_K_M.gguf",
-                          "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"),
-    "vision/projector.gguf": (VISION + "mmproj-F16.gguf",
-                              "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453"),
+    "english.whl": ("https://files.pythonhosted.org/packages/c0/4c/deb0861f7da9696f8a255f1731bb73e9412cca29c4b3888a3fcb2a930a59/vosk-0.3.45-py3-none-win_amd64.whl",
+                    "6994ddc68556c7e5730c3b6f6bad13320e3519b13ce3ed2aa25a86724e7c10ac"),
+    "english.zip": ("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
+                    "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"),
 }
+for pack in json.loads((ROOT / "src-tauri/packs.json").read_text()):
+    FILES[pack["name"]] = (pack["url"], pack["sha256"])
+
+
+def english(source, wheel):
+    with ZipFile(source) as archive:
+        for item in archive.namelist():
+            rel = Path(item)
+            if item.endswith("/") or ".." in rel.parts or rel.is_absolute():
+                continue
+            if wheel:
+                if rel.suffix != ".dll":
+                    continue
+                destination = DEST / "english" / rel.name
+            else:
+                destination = DEST / "english/model" / Path(*rel.parts[1:])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(archive.read(item))
 
 
 def digest(path):
@@ -65,7 +80,9 @@ def build():
     for name, (url, expected) in FILES.items():
         print("Checking", name, flush=True)
         source = fetch(url, expected)
-        if name.endswith(".zip"):
+        if name.startswith("english."):
+            english(source, name.endswith(".whl"))
+        elif name.endswith(".zip"):
             with ZipFile(source) as archive:
                 for item in archive.namelist():
                     f = Path(item).name

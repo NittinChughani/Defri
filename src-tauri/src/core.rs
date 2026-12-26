@@ -12,6 +12,7 @@ pub type Result<T> = std::result::Result<T, String>;
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
     Launch { app: String },
+    Window { op: WindowOp },
     Browse { url: String },
     Note { name: String, text: String },
     Inspect {},
@@ -20,9 +21,46 @@ pub enum Action {
     Type { text: String },
     Answer { text: String },
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowOp {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    Left,
+    Right,
+    Center,
+    Up,
+    Down,
+    NextTab,
+    PreviousTab,
+    NewTab,
+    Back,
+    Forward,
+}
+impl WindowOp {
+    pub fn instant(self) -> bool {
+        !matches!(self, Self::Close | Self::Back | Self::Forward)
+    }
+    pub fn navigation(self) -> bool {
+        matches!(
+            self,
+            Self::Up
+                | Self::Down
+                | Self::NextTab
+                | Self::PreviousTab
+                | Self::NewTab
+                | Self::Back
+                | Self::Forward
+        )
+    }
+}
 #[derive(Debug, Deserialize)]
 pub struct Permissions {
     pub inspect: bool,
+    #[serde(default)]
+    pub window: bool,
     launch: bool,
     browse: bool,
     note: bool,
@@ -33,6 +71,7 @@ impl Permissions {
     pub fn check(&self, action: &Action) -> Result<()> {
         let allowed = match action {
             Action::Answer { .. } => true,
+            Action::Window { .. } => self.window,
             Action::Launch { .. } => self.launch,
             Action::Browse { .. } => self.browse,
             Action::Note { .. } => self.note,
@@ -59,7 +98,7 @@ impl Action {
             Self::Launch { app } => matches!(app.as_str(), "Notepad" | "Calculator" | "Settings"),
             Self::Browse { url } => safe_site(url),
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
-            Self::Inspect {} => true,
+            Self::Inspect {} | Self::Window { .. } => true,
             Self::Click { label } | Self::Focus { label } => {
                 plain(label, 180) && !label.chars().any(char::is_control)
             }
@@ -121,6 +160,70 @@ pub fn quick(prompt: &str) -> Option<Action> {
     };
     let spoken = p.trim_end_matches(['.', '?', '!', '۔']).trim();
     let lower = spoken.to_ascii_lowercase();
+    // Exact, complete utterances only. Never match a substring of a
+    // negation, dictation, question or a second instruction.
+    let mut command = lower.trim_end_matches(" please").trim_end_matches(',');
+    for prefix in ["could you ", "can you ", "would you ", "please "] {
+        if let Some(rest) = command.strip_prefix(prefix) {
+            command = rest;
+        }
+    }
+    use WindowOp::*;
+    let op = match command {
+        "scroll up" | "scroll upwards" => Some(Up),
+        "scroll down" | "scroll downwards" => Some(Down),
+        "next tab" | "switch to the next tab" => Some(NextTab),
+        "previous tab" | "switch to the previous tab" => Some(PreviousTab),
+        "new tab" | "open a new tab" | "open new tab" => Some(NewTab),
+        "go back" => Some(Back),
+        "go forward" => Some(Forward),
+        "snap left"
+        | "move the window left"
+        | "move this window to the left"
+        | "snap window left" => Some(Left),
+        "snap right"
+        | "move the window right"
+        | "move this window to the right"
+        | "snap window right" => Some(Right),
+        "minimize it" | "ونڈو منیمائز کرو" | "ونڈو کو منیمائز کرو" => {
+            Some(Minimize)
+        }
+        "ونڈو میکسیمائز کرو" => Some(Maximize),
+        "ونڈو بند کرو" => Some(Close),
+        _ => {
+            let (verb, object) = command.split_once(' ').unwrap_or((command, ""));
+            if matches!(
+                object,
+                "" | "it"
+                    | "this"
+                    | "window"
+                    | "this window"
+                    | "the window"
+                    | "current window"
+                    | "the current window"
+                    | "active window"
+                    | "the active window"
+                    | "this app"
+                    | "the app"
+                    | "this application"
+                    | "the application"
+            ) {
+                match verb {
+                    "minimize" | "minimise" => Some(Minimize),
+                    "maximize" | "maximise" => Some(Maximize),
+                    "restore" | "unminimize" => Some(Restore),
+                    "center" | "centre" => Some(Center),
+                    "close" if !object.is_empty() => Some(Close),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(op) = op {
+        return Some(Action::Window { op });
+    }
     for start in ["highlight ", "show me ", "where is ", "find "] {
         if lower.starts_with(start) && !lower[start.len()..].contains(" on ") {
             let label = spoken[start.len()..]
@@ -149,11 +252,14 @@ pub fn quick(prompt: &str) -> Option<Action> {
             });
         }
     }
-    for app in ["Notepad", "Calculator", "Settings"] {
-        if ["open", "launch", "start"]
-            .iter()
-            .any(|verb| lower == format!("{verb} {}", app.to_ascii_lowercase()))
-        {
+    if let Some(("launch" | "open" | "start", name)) = command.split_once(' ') {
+        let app = match name.strip_prefix("the ").unwrap_or(name) {
+            "notepad" | "note pad" => Some("Notepad"),
+            "calculator" => Some("Calculator"),
+            "settings" | "windows settings" => Some("Settings"),
+            _ => None,
+        };
+        if let Some(app) = app {
             return Some(Action::Launch { app: app.into() });
         }
     }
@@ -242,6 +348,46 @@ mod tests {
             Some(Action::Note { .. })
         ));
         assert_eq!(quick("Click Back."), quick("Click Back"));
+    }
+    #[test]
+    fn window_routing() {
+        for prompt in [
+            "minimize",
+            "Minimize the window.",
+            "Can you please minimise this window?",
+            "minimize the active window please",
+            "ونڈو بند کرو",
+        ] {
+            assert!(
+                matches!(quick(prompt), Some(Action::Window { .. })),
+                "{prompt}"
+            );
+        }
+        for prompt in [
+            "don't open notepad",
+            "minimize and open notepad",
+            "don't minimize it",
+            "how do i open notepad",
+            "open it",
+            "minimize notepad",
+            "please open calculator then close it",
+        ] {
+            assert_eq!(quick(prompt), None, "{prompt}");
+        }
+        assert_eq!(
+            quick("Please open the calculator."),
+            Some(Action::Launch {
+                app: "Calculator".into()
+            })
+        );
+        assert_eq!(
+            quick("open note pad"),
+            Some(Action::Launch {
+                app: "Notepad".into()
+            })
+        );
+        assert!(!WindowOp::Close.instant());
+        assert_ne!(quick("maximize it"), quick("minimize it"));
     }
     #[test]
     fn limits() {

@@ -8,3 +8,4 @@ playwright-report/
 .DS_Store
 src-tauri/gen/schemas/
 src-tauri/runtime/
+__pycache__/

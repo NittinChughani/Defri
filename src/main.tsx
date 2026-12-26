@@ -46,6 +46,7 @@ type Hardware = {
   keys: boolean[];
 };
 const titles = {
+  window: "Window control",
   launch: "Launch app",
   browse: "Open website",
   type: "Type in blank Notepad",
@@ -57,6 +58,8 @@ const titles = {
 };
 type Plan = {
   kind: keyof typeof titles;
+  op?: string;
+  instant?: boolean;
   text?: string;
   url?: string;
   label?: string;
@@ -68,6 +71,7 @@ type Screen =
   | "settings"
   | "idle"
   | "listen"
+  | "receipt"
   | "waiting"
   | "review"
   | "result"
@@ -82,6 +86,8 @@ const defaults = {
   mic: false,
   window: false,
   voice: true,
+  speed: 100,
+  instant: true,
   language: "en",
   rate: 0,
   light: false,
@@ -99,6 +105,11 @@ const defaults = {
 };
 const commands = [
   ["Launch an app", "Open Calculator"],
+  ["Window controls", "Minimize the window"],
+  ["Restore a window", "Restore the window"],
+  ["Arrange windows", "Snap left"],
+  ["Scroll a page", "Scroll down"],
+  ["Switch browser tabs", "Next tab"],
   ["Write a note", "Take a note Call home tomorrow."],
   ["Visit a website", "Open https://github.com/NittinChughani/Defri"],
   ["See available controls", "Inspect window"],
@@ -155,6 +166,10 @@ function App() {
       return {
         ...defaults,
         ...JSON.parse(localStorage.getItem("defri2") || "{}"),
+        // Earlier versions only granted access to manually selected windows.
+        instant:
+          JSON.parse(localStorage.getItem("defri2") || "null")?.instant ??
+          !localStorage.getItem("defri2"),
       };
     } catch {
       return defaults;
@@ -165,6 +180,22 @@ function App() {
   const [screen, view] = useState<Screen>(prefs.ready ? "idle" : "setup");
   const [tab, tabTo] = useState("Voice"),
     [hw, hardware] = useState<Hardware>();
+  const [packs, setPacks] = useState<boolean[]>([]),
+    [downloading, setDownload] = useState(-1),
+    [progress, setProgress] = useState(0);
+  async function install(index: number) {
+    setDownload(index);
+    setProgress(0);
+    warn("");
+    try {
+      await invoke("install_pack", { index });
+      setPacks(await invoke<boolean[]>("pack_status"));
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      setDownload(-1);
+    }
+  }
   const [granting, ask] = useState(false),
     [warning, warn] = useState("");
   const [draft, write] = useState(""),
@@ -197,7 +228,7 @@ function App() {
       ? screen
       : screen === "idle"
         ? "bar"
-        : screen === "listen" || screen === "waiting"
+        : screen === "listen" || screen === "waiting" || screen === "receipt"
           ? "listen"
           : screen === "window" || screen === "commands" || screen === "history"
             ? "tools"
@@ -297,7 +328,11 @@ function App() {
     void invoke<Hardware>("hardware")
       .then(hardware)
       .catch((e) => warn(String(e)));
+    void invoke<boolean[]>("pack_status")
+      .then((p) => setPacks(p ?? []))
+      .catch(() => {});
     const hooks = [
+      listen<number>("download", (e) => setProgress(e.payload)),
       listen("summon", () => summon.current()),
       listen("release", () => up.current()),
       listen("halt", () => panic.current()),
@@ -312,6 +347,13 @@ function App() {
       })
       .catch((e) => warn(String(e)));
   }, [mode]);
+  useEffect(() => {
+    if (native && prefs.mic && prefs.language === "en") {
+      void invoke("stream_audio", { id: null, audio: "", end: false }).catch(
+        (e) => warn(String(e)),
+      );
+    }
+  }, [prefs.mic, prefs.language]);
   useEffect(() => {
     if (screen === "type") text.current?.focus();
   }, [screen]);
@@ -339,7 +381,7 @@ function App() {
       }
     }
     void sample();
-    const timer = setInterval(sample, 2000);
+    const timer = setInterval(sample, 500);
     return () => {
       live = false;
       clearInterval(timer);
@@ -388,13 +430,18 @@ function App() {
       error("Desktop actions are available in the Windows app.");
       return;
     }
-    invalidate();
+    if (expected === undefined) invalidate();
     const now = seq.current;
     write(value);
     say(prefs.guide ? "Looking for an answer" : "Working on it");
     view("waiting");
     try {
-      const token = await invoke<number>("begin");
+      const token =
+        expected === undefined
+          ? await invoke<number>("begin", {
+              window: prefs.window && !prefs.guide,
+            })
+          : id.current;
       if (now !== seq.current) return;
       id.current = token;
       // A hands-free callback can outlive the original attachment.
@@ -406,7 +453,7 @@ function App() {
         id: token,
         prompt: value.trim(),
         guide: prefs.guide,
-        allow: { ...prefs.allow, inspect: prefs.window },
+        allow: { ...prefs.allow, inspect: prefs.window, window: prefs.window },
         target: selected.current?.window ?? null,
         area,
         image: !!selected.current && image,
@@ -414,6 +461,32 @@ function App() {
       if (now !== seq.current) return;
       if (action.kind === "answer") {
         void done("Guidance", action.text!, now, true);
+        return;
+      }
+      if (action.kind === "window" && action.instant && prefs.instant) {
+        const detail = await invoke<string>("approve", {
+          id: token,
+          speed: prefs.speed,
+        });
+        if (now !== seq.current) return;
+        history((h) =>
+          [{ title: detail, detail: value, time: Date.now() }, ...h].slice(
+            0,
+            25,
+          ),
+        );
+        if (!watch || action.op === "minimize") off();
+        say(detail);
+        write("");
+        view("receipt");
+        window.setTimeout(
+          () => {
+            if (now !== seq.current) return;
+            if (looping.current) void listenNow(false, true);
+            else view("idle");
+          },
+          looping.current ? 240 : 980,
+        );
         return;
       }
       stopLoop();
@@ -429,7 +502,10 @@ function App() {
     view("waiting");
     say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string>("approve", { id: id.current });
+      const detail = await invoke<string>("approve", {
+        id: id.current,
+        speed: prefs.speed,
+      });
       void done(titles[plan.kind], detail, now);
     } catch (e) {
       if (now === seq.current) error(e);
@@ -448,10 +524,12 @@ function App() {
     view("listen");
     write("");
     say("Listening");
-    let partial = false,
-      complete = false;
+    let pending = Promise.resolve();
+    const streaming = prefs.language === "en";
     try {
-      const token = await invoke<number>("begin");
+      const token = await invoke<number>("begin", {
+        window: prefs.window && !prefs.guide,
+      });
       if (now !== seq.current) return;
       id.current = token;
       if (hold && !keys.current) {
@@ -459,35 +537,47 @@ function App() {
         return;
       }
       rec.current = record({
+        hold,
         meter: (v) => root.current?.style.setProperty("--level", String(v)),
-        partial: async (audio) => {
-          if (partial || now !== seq.current || complete) return;
-          partial = true;
-          try {
-            const caption = await invoke<string>("transcribe", {
-              id: token,
-              audio,
-              language: prefs.language,
-            });
-            if (!complete && now === seq.current) write(caption);
-          } catch {
-          } finally {
-            partial = false;
-          }
-        },
+        chunk: streaming
+          ? (audio) => {
+              pending = pending
+                .then(async () => {
+                  if (now !== seq.current) return;
+                  const caption = await invoke<string>("stream_audio", {
+                    id: token,
+                    audio,
+                    end: false,
+                  });
+                  if (now === seq.current && caption) write(caption);
+                })
+                .catch((e) => {
+                  if (now === seq.current) error(e);
+                });
+            }
+          : undefined,
         done: async (audio) => {
           if (now !== seq.current) return;
-          complete = true;
           rec.current = null;
           keys.current = false;
-          say("Transcribing");
-          view("waiting");
+          if (!streaming) {
+            say("Recognizing speech");
+            view("waiting");
+          }
           try {
-            const phrase = await invoke<string>("transcribe", {
-              id: token,
-              audio,
-              language: prefs.language,
-            });
+            await pending;
+            if (now !== seq.current) return;
+            const phrase = streaming
+              ? await invoke<string>("stream_audio", {
+                  id: token,
+                  audio: "",
+                  end: true,
+                })
+              : await invoke<string>("transcribe", {
+                  id: token,
+                  audio,
+                  language: prefs.language,
+                });
             if (now !== seq.current) return;
             if (
               /^(cancel|stop|never mind|nevermind)[.!]?$/i.test(phrase.trim())
@@ -586,7 +676,7 @@ function App() {
     );
   }
   const sw = (
-    key: "window" | "mic" | "voice" | "motion" | "guide" | "hold",
+    key: "window" | "mic" | "voice" | "motion" | "guide" | "hold" | "instant",
     label: string,
   ) => (
     <Toggle
@@ -662,7 +752,7 @@ function App() {
         )}
         {row(
           "Window access",
-          "Choose a window when you need help.",
+          "Control the active app or attach a window.",
           sw("window", "Window access"),
         )}
         {row(
@@ -706,7 +796,7 @@ function App() {
         {icon}
       </div>
       <div className="tabs">
-        {["Voice", "Access", "Display"].map((t) => (
+        {["Voice", "Access", "Display", "Downloads"].map((t) => (
           <button
             key={t}
             aria-pressed={tab === t}
@@ -731,15 +821,19 @@ function App() {
               )}
               {row(
                 "Speech language",
-                "Recognition runs on this device.",
+                "English streams live. Other languages use a pack.",
                 <select
                   aria-label="Speech language"
                   value={prefs.language}
                   onChange={(e) => patch({ language: e.target.value })}
                 >
                   <option value="en">English</option>
-                  <option value="ur">اردو</option>
-                  <option value="auto">Automatic</option>
+                  <option disabled={!packs[0]} value="ur">
+                    اردو
+                  </option>
+                  <option disabled={!packs[0]} value="auto">
+                    Automatic
+                  </option>
                 </select>,
               )}
               {row(
@@ -776,8 +870,13 @@ function App() {
             <section>
               {row(
                 "Window access",
-                "Select one supported window at a time.",
+                "Control the active app or attach one window.",
                 sw("window", "Window access"),
+              )}
+              {row(
+                "Instant window actions",
+                "Move, resize, scroll and switch tabs without review.",
+                sw("instant", "Instant window actions"),
               )}
               {row(
                 "Guide only",
@@ -803,13 +902,71 @@ function App() {
               )}
             </section>
             <p className="caption">
-              Every action needs approval. Avoid sharing sensitive windows. Stop
-              a task with Ctrl + Shift + F12.
+              Closing, history navigation, launches, clicks and writes require
+              review. Stop a task with Ctrl + Shift + F12.
+            </p>
+          </>
+        ) : tab === "Downloads" ? (
+          <>
+            <section>
+              {row("Live English", "Included with Defri", <Check />)}
+              {["Multilingual speech", "Guidance", "Vision"].map((label, i) => (
+                <React.Fragment key={label}>
+                  {row(
+                    label,
+                    downloading === i
+                      ? progress === 100
+                        ? "Verifying…"
+                        : progress + "% downloaded"
+                      : [
+                          "Urdu and automatic detection · 181 MiB",
+                          "Local answers · 508 MiB",
+                          "Images · 196 MiB · Needs Guidance",
+                        ][i],
+                    packs[i] ? (
+                      <Check />
+                    ) : downloading === i ? (
+                      <button onClick={() => void invoke("cancel_pack")}>
+                        Cancel
+                      </button>
+                    ) : (
+                      <button
+                        className="chip"
+                        disabled={
+                          !native ||
+                          downloading !== -1 ||
+                          (i === 2 && !packs[1])
+                        }
+                        onClick={() => void install(i)}
+                      >
+                        Add
+                      </button>
+                    ),
+                  )}
+                </React.Fragment>
+              ))}
+            </section>
+            <p className="caption">
+              Optional downloads come from Hugging Face and are verified before
+              use. Your audio and screen stay on this PC.
             </p>
           </>
         ) : (
           <>
             <section>
+              {row(
+                "Pointer speed",
+                prefs.speed + "% · Move the mouse to take over",
+                <input
+                  aria-label="Pointer speed"
+                  type="range"
+                  min="50"
+                  max="200"
+                  step="10"
+                  value={prefs.speed}
+                  onChange={(e) => patch({ speed: +e.target.value })}
+                />,
+              )}
               {row(
                 "Appearance",
                 "",
@@ -857,7 +1014,7 @@ function App() {
                 ? hw.cpu + " · " + Math.round(hw.ram / 1073741824) + " GB RAM"
                 : "Windows desktop"}
               <br />
-              Defri 0.2 · Local speech and vision included
+              Defri 0.3 · Offline voice controls
             </p>
           </>
         )}
@@ -918,35 +1075,42 @@ function App() {
     </div>
   );
   const live = screen === "listen";
-  const listening = (
-    <div className="listening">
-      <div className="livebar">
-        {live ? (
-          <button
-            className="recording"
-            aria-label="Finish speaking"
-            onClick={() => rec.current?.stop()}
-          >
-            <Square fill="currentColor" />
-          </button>
-        ) : (
-          <LoaderCircle className="spin" />
-        )}
-        <div>
-          <b>{status}</b>
-          {live && loop && <small>Hands-free</small>}
-        </div>
-        {live && <Wave active />}
-        <div className="grow" />
-        <button aria-label="Stop" onClick={cancel}>
-          <X />
-        </button>
+  const listening =
+    screen === "receipt" ? (
+      <div className="receipt" role="status">
+        <Check />
+        <b>{status}</b>
       </div>
-      <small dir="auto" className="heard">
-        {draft || (live ? "Speak now. Pause to finish." : "Press Esc to stop.")}
-      </small>
-    </div>
-  );
+    ) : (
+      <div className="listening">
+        <div className="livebar">
+          {live ? (
+            <button
+              className="recording"
+              aria-label="Finish speaking"
+              onClick={() => rec.current?.stop()}
+            >
+              <Square fill="currentColor" />
+            </button>
+          ) : (
+            <LoaderCircle className="spin" />
+          )}
+          <div>
+            <b>{status}</b>
+            {live && loop && <small>Hands-free</small>}
+          </div>
+          {live && <Wave active />}
+          <div className="grow" />
+          <button aria-label="Stop" onClick={cancel}>
+            <X />
+          </button>
+        </div>
+        <small dir="auto" className="heard">
+          {draft ||
+            (live ? "Speak now. Pause to finish." : "Press Esc to stop.")}
+        </small>
+      </div>
+    );
   const heading = {
     type: "Keyboard",
     window: "Choose a window",
@@ -1158,7 +1322,7 @@ function App() {
                 )}
               {row(
                 "Watch for changes",
-                "Sample this window every 2 seconds for 90 seconds.",
+                "Sample this window twice per second for 90 seconds.",
                 <Toggle
                   label="Watch for changes"
                   value={track}
@@ -1212,7 +1376,7 @@ function App() {
           <>
             <b className="actionTitle">
               <ShieldCheck />
-              {titles[plan.kind]}
+              {plan.op ? "Window · " + plan.op : titles[plan.kind]}
             </b>
             <div className="detail" dir="auto">
               {[plan.app, plan.name, plan.url, plan.label, plan.text]
@@ -1226,9 +1390,7 @@ function App() {
               </small>
             )}
             {plan.kind === "note" && (
-              <small>
-                Save and verify a new file, then open it in Notepad.
-              </small>
+              <small>Save and verify a new file in a folder you choose.</small>
             )}
             <div className="buttons">
               <button onClick={() => input(draft)}>Edit</button>
@@ -1292,6 +1454,7 @@ function App() {
         {screen === "error" && (
           <>
             <p role="alert">{status}</p>
+            {draft && <small dir="auto">Heard “{draft}”</small>}
             <div className="buttons">
               <button onClick={settings}>Settings</button>
               <button className="primary" onClick={() => input(draft)}>
