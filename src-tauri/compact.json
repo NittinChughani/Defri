@@ -1,0 +1,19 @@
+{
+  "bundle": {
+    "resources": [
+      "runtime/*.txt",
+      "runtime/english/",
+      "runtime/speech/*.dll",
+      "runtime/speech/*.exe",
+      "runtime/vision/*.dll",
+      "runtime/vision/*.exe",
+      "runtime/vision/LICENSE-LLVM-OpenMP"
+    ],
+    "windows": {
+      "nsis": {
+        "compression": "lzma",
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

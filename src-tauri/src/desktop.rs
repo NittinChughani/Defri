@@ -1,5 +1,5 @@
 pub mod window;
-// Only explicitly attached windows can provide content and UI Automation controls.
+// Capture requires an attachment. Direct named commands can target a permitted active app.
 use crate::core::{save_new, Action, Gate, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -336,7 +336,85 @@ fn open(uri: &str) -> Result<String> {
     }
     Ok("Windows accepted the request. Check the destination in the opened app.".into())
 }
+fn browser(app: &str, url: &str, gate: &Gate, id: u64) -> Result<String> {
+    use windows::Win32::UI::Shell::*;
+    let relative = match app {
+        "Browser" => return open(url),
+        "Chrome" => "Google/Chrome/Application/chrome.exe",
+        "Edge" => "Microsoft/Edge/Application/msedge.exe",
+        "Firefox" => "Mozilla Firefox/firefox.exe",
+        _ => return Err("Unsupported browser.".into()),
+    };
+    for folder in [
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_LocalAppData,
+    ] {
+        let directory = unsafe {
+            let Ok(raw) = SHGetKnownFolderPath(&folder, KF_FLAG_DEFAULT, None) else {
+                continue;
+            };
+            let path = raw.to_string();
+            CoTaskMemFree(Some(raw.0.cast()));
+            path.map_err(|e| e.to_string())?
+        };
+        let exe = PathBuf::from(directory).join(relative);
+        if !exe.is_file() {
+            continue;
+        }
+        gate.check(id)?;
+        Command::new(exe)
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        for _ in 0..36 {
+            gate.check(id)?;
+            if window::foreground().is_some_and(|t| t.app == app) {
+                return Ok(format!("{app} is active. Navigation requested."));
+            }
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        return Err(format!(
+            "Sent the address to {app}, but couldn’t verify the active window."
+        ));
+    }
+    Err(format!("Couldn’t find {app}. Try the default browser."))
+}
+// Wait for a control to appear after a user-approved click. Do not
+// reuse a UIA element or screen coordinate across steps or reviews.
+pub fn wait_control(t: &Target, label: &str, gate: &Gate, id: u64) -> Result<()> {
+    let (_apt, ui) = automation()?;
+    let start = std::time::Instant::now();
+    loop {
+        gate.check(id)?;
+        let items = controls(&ui, t.checked()?, gate, id)?;
+        let mut found = items
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(label));
+        if let Some((_, node)) = found.next() {
+            if found.next().is_some() {
+                return Err("Several controls match. Stopped before the next click.".into());
+            }
+            unsafe {
+                if node.CurrentIsEnabled().is_ok_and(|b| b.as_bool())
+                    && node
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .is_ok()
+                {
+                    t.checked()?;
+                    return gate.check(id);
+                }
+            }
+        }
+        if start.elapsed() >= Duration::from_millis(1600) {
+            return Err(format!("Could not verify “{label}” in this window."));
+        }
+        std::thread::sleep(Duration::from_millis(70));
+    }
+}
+
 pub fn execute(
+    background: bool,
     action: Action,
     target: Option<Target>,
     dir: Option<PathBuf>,
@@ -366,9 +444,14 @@ pub fn execute(
             }
             Ok(format!("Switched to {app}"))
         }
-        Action::Window { op } => {
-            window::execute_window(op, target.ok_or("No active window.")?, speed, gate, id)
-        }
+        Action::Window { op } => window::control(
+            op,
+            target.ok_or("No active window.")?,
+            speed,
+            gate,
+            id,
+            background,
+        ),
         Action::Launch { app } => {
             if app == "Settings" {
                 return open("ms-settings:");
@@ -383,6 +466,7 @@ pub fn execute(
             Ok(format!("Launched {app}."))
         }
         Action::Browse { url } => open(&url),
+        Action::Browser { app, url } => browser(&app, &url, gate, id),
         Action::Note { name, text } => {
             let dir = dir.ok_or("Choose a destination first.")?;
             let path = save_new(&dir, &name, &text)?;
@@ -426,8 +510,22 @@ pub fn execute(
                     let pat = node
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                         .map_err(|_| "This control does not support clicking.")?;
+                    if background {
+                        gate.check(id)?;
+                        t.checked()?;
+                        if !node
+                            .CurrentName()
+                            .is_ok_and(|s| s.to_string().eq_ignore_ascii_case(&label))
+                            || !node.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                            || !node.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
+                        {
+                            return Err("Control changed. Background click cancelled.".into());
+                        }
+                        pat.Invoke().map_err(|e| e.to_string())?;
+                        return Ok(format!("Invoked “{label}” with Windows accessibility."));
+                    }
                     let _ = SetForegroundWindow(h);
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(48));
                     t.checked()?;
                     gate.check(id)?;
                     if GetForegroundWindow() != h

@@ -39,6 +39,18 @@ pub fn remember_activation(h: HWND) {
         let _ = SetWindowSubclass(h, Some(event), 77, 0);
     }
 }
+// Only compare the desktop session's most recent input timestamp. No
+// keyboard content, mouse coordinates or input history are collected.
+pub fn last_input() -> Result<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut info) }
+        .ok()
+        .map_err(|e| e.to_string())?;
+    Ok(info.dwTime)
+}
 pub fn foreground() -> Option<Target> {
     unsafe {
         let h = GetForegroundWindow();
@@ -108,16 +120,27 @@ fn check(t: &Target) -> Result<HWND> {
     Ok(h)
 }
 
-fn navigate(op: WindowOp, t: &Target, h: HWND, gate: &Gate, id: u64) -> Result<String> {
+fn navigate(
+    op: WindowOp,
+    t: &Target,
+    h: HWND,
+    gate: &Gate,
+    id: u64,
+    speed: u32,
+    background: bool,
+) -> Result<String> {
     use WindowOp::*;
     unsafe {
         if !matches!(op, Up | Down) && !matches!(t.app.as_str(), "Chrome" | "Edge" | "Firefox") {
             return Err("Tab and history controls need a supported browser.".into());
         }
-        if GetForegroundWindow() != h {
+        if background && !matches!(op, Up | Down) {
+            return Err("This shortcut needs foreground control.".into());
+        }
+        if !background && GetForegroundWindow() != h {
             let _ = SetForegroundWindow(h);
         }
-        if GetForegroundWindow() != h
+        if (!background && GetForegroundWindow() != h)
             || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_ESCAPE]
                 .iter()
                 .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
@@ -137,6 +160,13 @@ fn navigate(op: WindowOp, t: &Target, h: HWND, gate: &Gate, id: u64) -> Result<S
             if GetAncestor(child, GA_ROOT) != h {
                 return Err("Window is covered.".into());
             }
+            if !background && speed > 0 {
+                glide(h, pt, speed, gate, id)?;
+                if check(t)? != h || WindowFromPoint(pt) != child {
+                    return Err("Scroll target changed.".into());
+                }
+            }
+            gate.check(id)?;
             let delta = if op == Up { 360i32 } else { -360 };
             PostMessageW(
                 Some(child),
@@ -153,6 +183,13 @@ fn navigate(op: WindowOp, t: &Target, h: HWND, gate: &Gate, id: u64) -> Result<S
             NewTab => &[VK_CONTROL, VK_T],
             Back => &[VK_MENU, VK_LEFT],
             Forward => &[VK_MENU, VK_RIGHT],
+            ZoomIn => &[VK_CONTROL, VK_OEM_PLUS],
+            ZoomOut => &[VK_CONTROL, VK_OEM_MINUS],
+            ZoomReset => &[VK_CONTROL, VK_0],
+            Top => &[VK_CONTROL, VK_HOME],
+            Bottom => &[VK_CONTROL, VK_END],
+            Reopen => &[VK_CONTROL, VK_SHIFT, VK_T],
+            Reload => &[VK_CONTROL, VK_R],
             _ => return Err("Unsupported navigation.".into()),
         };
         let key = |v, flags| INPUT {
@@ -241,6 +278,16 @@ fn caption(h: HWND, op: WindowOp) -> Option<POINT> {
     }
 }
 pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64) -> Result<String> {
+    control(op, t, speed, gate, id, false)
+}
+pub fn control(
+    op: WindowOp,
+    t: Target,
+    speed: u32,
+    gate: &Gate,
+    id: u64,
+    background: bool,
+) -> Result<String> {
     use WindowOp::*;
     let h = check(&t)?;
     gate.check(id)?;
@@ -250,9 +297,22 @@ pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64)
             return Err("Window already minimized.".into());
         }
         if op.navigation() {
-            return navigate(op, &t, h, gate, id);
+            return navigate(op, &t, h, gate, id, speed, background);
         }
-        if speed > 0 {
+        if background {
+            let supported = match op {
+                Minimize => true,
+                Restore => was_minimized,
+                Left | Right | Shrink | Center => !IsZoomed(h).as_bool(),
+                _ => false,
+            };
+            if !supported {
+                return Err("This operation needs foreground control. Nothing was changed.".into());
+            }
+        } else if speed > 0 && !was_minimized {
+            if GetForegroundWindow() != h && foreground().as_ref() == Some(&t) {
+                let _ = SetForegroundWindow(h);
+            }
             if let Some(pt) = caption(h, op) {
                 glide(h, pt, speed, gate, id)?;
                 if check(&t)? != h || caption(h, op) != Some(pt) {
@@ -269,18 +329,21 @@ pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64)
         let required = match op {
             Minimize => WS_MINIMIZEBOX,
             Maximize => WS_MAXIMIZEBOX,
-            Left | Right => WS_THICKFRAME,
+            Left | Right | Shrink => WS_THICKFRAME,
             _ => WINDOW_STYLE(0),
         };
         if style & required.0 != required.0 {
             return Err("This window does not support that change.".into());
         }
         let show = match op {
+            Minimize if background => SW_SHOWMINNOACTIVE,
+            Restore if background => SW_SHOWNOACTIVATE,
             Minimize => SW_MINIMIZE,
             Maximize => SW_MAXIMIZE,
             _ => SW_RESTORE,
         };
-        if !ShowWindowAsync(h, show).as_bool() {
+        if (!background || matches!(op, Minimize | Restore)) && !ShowWindowAsync(h, show).as_bool()
+        {
             return Err("Windows declined the request.".into());
         }
         for _ in 0..60 {
@@ -302,7 +365,7 @@ pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64)
                 return Ok("Window restored".into());
             }
             if !minimized && !maximized {
-                if matches!(op, Left | Right | Center) {
+                if matches!(op, Left | Right | Center | Shrink) {
                     let mut info = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
@@ -315,6 +378,18 @@ pub fn execute_window(op: WindowOp, t: Target, speed: u32, gate: &Gate, id: u64)
                     GetWindowRect(h, &mut current).map_err(|e| e.to_string())?;
                     let (w, hgt) = (r.right - r.left, r.bottom - r.top);
                     let (x, y, width, height) = match op {
+                        Shrink => {
+                            let cw = ((current.right - current.left) * 4 / 5).max(200).min(w);
+                            let ch = ((current.bottom - current.top) * 4 / 5).max(120).min(hgt);
+                            (
+                                (current.left + (current.right - current.left - cw) / 2)
+                                    .clamp(r.left, r.right - cw),
+                                (current.top + (current.bottom - current.top - ch) / 2)
+                                    .clamp(r.top, r.bottom - ch),
+                                cw,
+                                ch,
+                            )
+                        }
                         Left => (r.left, r.top, w / 2, hgt),
                         Right => (r.left + w / 2, r.top, w - w / 2, hgt),
                         _ => {
@@ -369,14 +444,7 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
             return SetCursorPos(point.x, point.y).map_err(|e| e.to_string());
         }
         let start = previous;
-        let mut input = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            ..Default::default()
-        };
-        GetLastInputInfo(&mut input)
-            .ok()
-            .map_err(|e| e.to_string())?;
-        let last = input.dwTime;
+        let last = last_input()?;
         let distance = ((point.x - start.x) as f64).hypot((point.y - start.y) as f64);
         let duration = (0.13 + distance / 5200.).min(0.47) * 100. / speed.clamp(50, 200) as f64;
         let clock = std::time::Instant::now();
@@ -384,11 +452,8 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
             gate.check(id)?;
             let mut actual = POINT::default();
             GetCursorPos(&mut actual).map_err(|e| e.to_string())?;
-            GetLastInputInfo(&mut input)
-                .ok()
-                .map_err(|e| e.to_string())?;
             if actual != previous
-                || input.dwTime != last
+                || last_input()? != last
                 || GetForegroundWindow() != h
                 || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
             {
@@ -410,41 +475,77 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
     }
 }
 
+pub fn fixture(title: String) {
+    use windows::core::w;
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            w!("STATIC"),
+            &HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120,
+            140,
+            540,
+            330,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let clock = std::time::Instant::now();
+        while clock.elapsed() < Duration::from_secs(15) && IsWindow(Some(h)).as_bool() {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&m);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+// The recognition test can operate only on a fresh child owned by the test.
+pub fn exercise_minimize(op: WindowOp) -> Result<()> {
+    use windows::core::w;
+    if op != WindowOp::Minimize {
+        return Err("Incorrect voice action.".into());
+    }
+    let title = format!("Defri voice fixture {}", std::process::id());
+    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .arg("--voice-fixture")
+        .arg(&title)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    let result = (|| {
+        let target = (0..150)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(40));
+                let h = unsafe { FindWindowW(w!("STATIC"), &HSTRING::from(&title)) }.ok()?;
+                identify_window(h).filter(|t| t.pid == pid)
+            })
+            .ok_or("Missing voice test window.")?;
+        let gate = Gate::default();
+        let token = gate.start();
+        let target = resolve(op, Some(target), None)?;
+        execute_window(op, target.clone(), 100, &gate, token)?;
+        if !unsafe { IsIconic(HWND(target.id as _)) }.as_bool() {
+            return Err("Window did not minimize.".into());
+        }
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::core::w;
-    // The worker owns a real, disposable top-level window. The test never
-    // touches any pre-existing app on the machine.
     #[test]
     fn window_worker() {
-        let Ok(title) = std::env::var("DEFRI_WINDOW_TEST") else {
-            return;
-        };
-        unsafe {
-            let h = CreateWindowExW(
-                WS_EX_APPWINDOW,
-                w!("STATIC"),
-                &HSTRING::from(title),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                120,
-                140,
-                540,
-                330,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let clock = std::time::Instant::now();
-            while clock.elapsed() < Duration::from_secs(15) && IsWindow(Some(h)).as_bool() {
-                let mut m = MSG::default();
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&m);
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
+        if let Ok(title) = std::env::var("DEFRI_WINDOW_TEST") {
+            fixture(title);
         }
     }
     #[test]
@@ -468,6 +569,17 @@ mod tests {
             .expect("test window");
         let gate = Gate::default();
         let id = gate.start();
+        let cursor = || {
+            let mut pt = POINT::default();
+            unsafe { GetCursorPos(&mut pt).unwrap() };
+            pt
+        };
+        let before = cursor();
+        for op in [WindowOp::Center, WindowOp::Minimize, WindowOp::Restore] {
+            control(op, target.clone(), 100, &gate, id, true).unwrap();
+        }
+        assert_eq!(cursor(), before);
+        assert!(control(WindowOp::NextTab, target.clone(), 100, &gate, id, true).is_err());
         let mut wrong = target.clone();
         wrong.pid = 0;
         assert!(execute_window(WindowOp::Minimize, wrong, 0, &gate, id).is_err());

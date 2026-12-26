@@ -50,6 +50,7 @@ const titles = {
   switch: "Switch to app",
   launch: "Launch app",
   browse: "Open website",
+  browser: "Open in browser",
   type: "Type in blank Notepad",
   note: "Create a new note",
   inspect: "Inspect controls",
@@ -58,6 +59,7 @@ const titles = {
   answer: "Guidance",
 };
 type Plan = {
+  step?: number;
   kind: keyof typeof titles;
   op?: string;
   instant?: boolean;
@@ -241,6 +243,9 @@ function App() {
   const summon = useRef(() => {}),
     up = useRef(() => {}),
     panic = useRef(() => {});
+  useEffect(() => {
+    if (native && screen === "idle") void invoke("stop").catch(() => {});
+  }, [screen]);
   function stopLoop() {
     repeat(false);
     looping.current = false;
@@ -395,7 +400,7 @@ function App() {
     if (looping.current && now === seq.current)
       window.setTimeout(() => {
         if (looping.current && now === seq.current) void listenNow(false, true);
-      }, 700);
+      }, 280);
   }
   async function done(
     title: string,
@@ -427,7 +432,7 @@ function App() {
     }
     next(now);
   }
-  async function submit(value: string, expected?: number) {
+  async function submit(value: string, expected?: number, recovered = false) {
     if (!value.trim() || (expected !== undefined && seq.current !== expected))
       return;
     if (!native) {
@@ -436,6 +441,17 @@ function App() {
     }
     if (expected === undefined) invalidate();
     const now = seq.current;
+    if (/^turn off guide (mode|only)[.!]?$/i.test(value.trim())) {
+      stopLoop();
+      patch({ guide: false });
+      say("Guide only is off");
+      write("");
+      view("receipt");
+      window.setTimeout(() => {
+        if (seq.current === now) view("idle");
+      }, 1050);
+      return;
+    }
     write(value);
     say(prefs.guide ? "Looking for an answer" : "Working on it");
     view("waiting");
@@ -470,6 +486,7 @@ function App() {
       if (
         (action.kind === "window" || action.kind === "switch") &&
         action.instant &&
+        !recovered &&
         prefs.instant
       ) {
         const detail = await invoke<string>("approve", {
@@ -510,10 +527,17 @@ function App() {
     view("waiting");
     say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string>("approve", {
+      const detail = await invoke<string | Plan>("approve", {
         id: id.current,
+        step: plan.step ?? 0,
         speed: prefs.motion ? prefs.speed : 0,
       });
+      if (now !== seq.current) return;
+      if (typeof detail !== "string") {
+        propose(detail);
+        view("review");
+        return;
+      }
       void done(titles[plan.kind], detail, now);
     } catch (e) {
       if (now === seq.current) error(e);
@@ -542,6 +566,7 @@ function App() {
     say("Listening");
     let pending = Promise.resolve();
     const streaming = prefs.language === "en";
+    let streamFailed = false;
     try {
       const token = await invoke<number>("begin", {
         window: prefs.window && !prefs.guide,
@@ -559,7 +584,7 @@ function App() {
           ? (audio) => {
               pending = pending
                 .then(async () => {
-                  if (now !== seq.current) return;
+                  if (now !== seq.current || streamFailed) return;
                   const caption = await invoke<string>("stream_audio", {
                     id: token,
                     audio,
@@ -568,7 +593,9 @@ function App() {
                   if (now === seq.current && caption) write(caption);
                 })
                 .catch((e) => {
-                  if (now === seq.current) error(e);
+                  if (now !== seq.current) return;
+                  if (packs[0]) streamFailed = true;
+                  else error(e);
                 });
             }
           : undefined,
@@ -583,17 +610,30 @@ function App() {
           try {
             await pending;
             if (now !== seq.current) return;
-            const phrase = streaming
-              ? await invoke<string>("stream_audio", {
+            let phrase = "";
+            if (streaming && !streamFailed) {
+              try {
+                phrase = await invoke<string>("stream_audio", {
                   id: token,
                   audio: "",
                   end: true,
-                })
-              : await invoke<string>("transcribe", {
-                  id: token,
-                  audio,
-                  language: prefs.language,
                 });
+              } catch (e) {
+                // A silent turn is not a signal to guess with another model.
+                if (!packs[0] || String(e).includes("didn’t catch")) throw e;
+                streamFailed = true;
+              }
+            }
+            if (!streaming || streamFailed) {
+              if (now !== seq.current) return;
+              say("Recognizing speech");
+              view("waiting");
+              phrase = await invoke<string>("transcribe", {
+                id: token,
+                audio: audio(),
+                language: prefs.language,
+              });
+            }
             if (now !== seq.current) return;
             if (
               /^(cancel|stop|never mind|nevermind)[.!]?$/i.test(phrase.trim())
@@ -601,7 +641,7 @@ function App() {
               cancel();
               return;
             }
-            await submit(phrase, now);
+            await submit(phrase, now, streamFailed);
           } catch (e) {
             if (now === seq.current) error(e);
           }
@@ -1030,7 +1070,7 @@ function App() {
                 ? hw.cpu + " · " + Math.round(hw.ram / 1073741824) + " GB RAM"
                 : "Windows desktop"}
               <br />
-              Defri 0.3 · Offline voice controls
+              Defri 0.4 · Offline voice controls
             </p>
           </>
         )}
@@ -1395,6 +1435,14 @@ function App() {
               {plan.op
                 ? (
                     {
+                      shrink: "Resize window",
+                      zoomin: "Zoom in",
+                      zoomout: "Zoom out",
+                      zoomreset: "Reset zoom",
+                      top: "Top of page",
+                      bottom: "Bottom of page",
+                      reload: "Reload page",
+                      reopen: "Reopen tab",
                       close: "Close window",
                       minimize: "Minimize window",
                       maximize: "Maximize window",

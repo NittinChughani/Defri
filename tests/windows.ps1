@@ -12,11 +12,8 @@ Write-Output "Installer size $($setup.Length) bytes"
 $installedSize = (Get-ChildItem $install -File -Recurse | Measure-Object -Property Length -Sum).Sum
 Write-Output "Installed files $installedSize bytes"
 Get-Content (Join-Path $env:RUNNER_TEMP "voice.timings.txt")
-if ($setup.Length -gt 110MB) { throw "Compact installer exceeded 110 MiB" }
-foreach ($model in @("speech/multi.bin","vision/model.gguf","vision/projector.gguf")) {
-    if (Test-Path "$install/runtime/$model") { throw "Optional model bundled" }
-}
-foreach ($file in @("english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/whisper-cli.exe","vision/llama-server.exe")) {
+if ($setup.Length -gt 1150MB) { throw "Offline installer exceeded its size budget" }
+foreach ($file in @("speech/multi.bin","vision/model.gguf","vision/projector.gguf","english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/whisper-cli.exe","vision/llama-server.exe")) {
     $copy = Get-FileHash "$install/runtime/$file"
     $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
     if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }
@@ -33,7 +30,7 @@ $unicodeRoot = Join-Path $env:RUNNER_TEMP ("Speech-" + [char]0x00E9)
 New-Item -ItemType Directory -Force -Path $unicodeRoot | Out-Null
 Copy-Item "$install/runtime/english" "$unicodeRoot/english" -Recurse
 Test-InstalledSpeech $unicodeRoot
-Write-Output "Installed speech recognized both fixtures from standard and Unicode paths."
+Write-Output "Installed speech routed Calculator and minimized disposable windows from standard and Unicode paths."
 $process = Start-Process -FilePath "$install/defri.exe" -PassThru
 function Find-DefriElement([string]$label, [switch]$Button) {
     Write-Output "Waiting for $label" | Out-Host

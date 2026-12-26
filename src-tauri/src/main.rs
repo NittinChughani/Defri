@@ -8,11 +8,18 @@ mod desktop;
 mod model;
 #[cfg(windows)]
 mod packs;
+mod route;
 #[cfg(windows)]
 mod stream;
 #[cfg(windows)]
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--voice-fixture") {
+        if let Some(title) = args.get(2) {
+            desktop::window::fixture(title.to_string_lossy().into_owned());
+        }
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "--speech-check") {
         let result = (|| {
             let root = args

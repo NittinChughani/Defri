@@ -27,7 +27,7 @@ type Events = {
   meter: (peak: number) => void;
   chunk?: (audio: string) => void;
   hold: boolean;
-  done: (audio: string) => void;
+  done: (audio: () => string) => void;
   error: (message: string) => void;
 };
 export function record(events: Events): Recorder {
@@ -62,7 +62,8 @@ export function record(events: Events): Recorder {
         const tail = pcm.slice(sent, size);
         events.chunk(encode(tail, tail.length));
       }
-      events.done(events.chunk ? "" : encode(pcm, size));
+      // Only encode a complete turn for multilingual recognition or recovery.
+      events.done(() => encode(pcm, size));
     }
   }
   async function start() {
