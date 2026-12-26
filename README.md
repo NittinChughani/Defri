@@ -5,7 +5,7 @@
 
 ## Install
 
-Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The compact installer includes offline English voice controls. Optional local models are available in **Settings → Downloads**. It can install the Microsoft WebView2 runtime if missing, which may need a network connection. No model manager, keys or account are needed to use Defri.
+Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The full installer includes English streaming, multilingual speech, local planning and vision. It can install the Microsoft WebView2 runtime if missing, which may need a network connection. No model manager, keys or account are needed to use Defri.
 
 ## First launch
 
@@ -13,7 +13,7 @@ Review the microphone, window access and spoken reply choices. Open the settings
 
 ## Control the active app
 
-Enable **Window access**, switch to the app you want to control and press **Ctrl + Shift + Space**. Say “Minimize the window” and pause. Defri checks the target and shows the result briefly in the bar. To review even reversible actions first, disable **Instant window actions**.
+Enable **Window access**, switch to the app you want to control and press **Ctrl + Shift + Space**. Say “Minimize the window” and pause. Defri checks the target and shows the result briefly in the bar. To review even reversible actions first, disable **Instant window actions**. If **Guide only** is on, say “turn off guide mode” and repeat the request. Changing modes never grants a permission.
 
 | Say | Behavior |
 | --- | --- |
@@ -24,8 +24,14 @@ Enable **Window access**, switch to the app you want to control and press **Ctrl
 | “Switch to Chrome” | Activate an existing Chrome, Firefox, Edge, Notepad or Calculator window by name. If several match, attach one first. |
 | “New tab”, “Next tab”, “Previous tab” | Send a shortcut to Chrome, Edge or Firefox. |
 | “Go back”, “Go forward”, “Close the window” | Review the destination before continuing. |
+| “Make this window smaller”, “Put it on the left and scroll down” | Resize or run a short sequence in one window. |
+| “A little more” | Repeat a scroll in the same window within 20 seconds. |
+| “Open Chrome and search for weather in Islamabad” | Review the browser and encoded Google search URL. Opening it uses the network. |
+| “Zoom in”, “Scroll to the bottom”, “Reopen the last tab” | Use browser shortcuts. Reopening a tab requires review. |
 
-An explicitly attached window takes priority. Defri skips its own window, checks the app and title and stops if the target changes. For exposed standard title buttons it can move the pointer to the verified control. Custom title bars use native window commands directly. Change pointer speed in **Settings → Display**. Move the mouse or press a key during pointer travel to take over.
+An explicitly attached window takes priority. Defri skips its own window, checks the app and title and stops if the target changes. By default the pointer glides to verified standard title buttons, scroll targets and named controls. Custom title bars use native window commands directly. Change pointer speed in **Settings → Display**. Move the mouse or press a key during pointer travel to take over.
+
+Say “scroll down in the background” or “in the background click Back” for one request without moving the pointer. Background operation supports visible scroll areas, positioning normal windows and invoking accessible controls in an attached window. An app may react by focusing itself. Defri rejects unsupported background actions instead of switching to foreground control.
 
 | Control | What it does |
 | --- | --- |
@@ -34,21 +40,23 @@ An explicitly attached window takes priority. Defri skips its own window, checks
 | Monitor | Choose a window. Press again to disconnect. |
 | Keyboard | Type or correct one request. |
 | Settings | Change preferences, disable the microphone or quit. |
-| Esc in Defri or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
+| Esc during a task or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
 
-Launch requests such as “Open Calculator”, clicks, typing and file creation require review. **Correct** replaces a proposal by voice. Unmatched speech cannot generate desktop actions. Free-form answers and **Guide only** use optional local Guidance.
+Launch requests such as “Open Calculator”, clicks, typing and file creation require review. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
+
+For “click View then click Zoom”, approve the first click. Defri reads the controls again and looks for a unique, enabled Zoom control before offering the next review. Each click has its own approval. A new window, changed title, ambiguous match or missing control stops the sequence. Defri cannot roll back earlier steps. Browser keystrokes, scrolling and control invocation confirm dispatch, not the resulting page content.
 
 ## Speech and downloads
 
 English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 320 ms or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
 
-| Optional download | Approximate size | Use |
+| Included model | Approximate size | Use |
 | --- | ---: | --- |
 | Multilingual speech | 181 MiB | Urdu or automatic language detection. Processes a complete turn and can take longer. Most commands use English phrasing. |
-| Guidance | 508 MiB | Answer questions locally. |
+| Guidance | 508 MiB | Plan actions and answer questions locally. |
 | Vision | 196 MiB | Add selected images to Guidance. |
 
-These weights are downloaded from Hugging Face over HTTPS, verified against pinned SHA-256 digests, and installed in the per-user runtime directory. Downloading all three adds about 885 MiB. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
+The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. They add about 885 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
 
 ## Window guidance
 
@@ -60,11 +68,11 @@ With window access enabled, choose a supported visible Notepad, Calculator, Chro
 
 ## Local processing
 
-Defri keeps the English speech model in memory and resets recognition between turns. Free-form requests launch a local inference process with a temporary authenticated loopback connection. Helpers terminate after the request or cancellation. Quick commands skip language model loading. Defri stores preferences locally and keeps up to 25 results in memory. It does not save audio or snapshots. Websites and external apps can use the network.
+Defri keeps the English speech model in memory and resets recognition between turns. Free-form requests launch a local inference process with a temporary authenticated loopback connection. The planner stays warm for up to 90 seconds after a reply. Cancelling during inference terminates the running helper. Quick commands skip language model loading. Defri stores preferences locally and keeps up to 25 results in memory. It does not save audio or snapshots. Websites and external apps can use the network.
 
 ## Development
 
-Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`. To bundle every weight for offline distribution use `src-tauri/offline.json` instead. The Windows workflow tests all engines but distributes the compact installer.
+Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`. For a smaller English-only distribution use `src-tauri/compact.json` instead. The Windows workflow packages all models and tests the installed speech worker with generated audio and a disposable window.
 
 The browser preview from `npm run dev` has no desktop access. Use `npm run build` for type checking, `npx playwright install chromium` and `npm test` for browser tests, and `cargo test --locked --manifest-path src-tauri/Cargo.toml` for Rust tests. The Windows workflow adds generated speech, live local model requests, installation checks and Windows UI Automation.
 

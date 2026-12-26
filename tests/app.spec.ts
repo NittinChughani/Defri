@@ -35,6 +35,20 @@ async function desktop(page: Page) {
               await new Promise((r) => Object.assign(window, { finish: r }));
             if (data.guide)
               return { kind: "answer", text: "Look in the toolbar." };
+            if (data.prompt === "show me the next section")
+              return {
+                kind: "window",
+                op: "down",
+                name: "Editor",
+                instant: false,
+              };
+            if (data.prompt === "click View then click Zoom")
+              return {
+                kind: "click",
+                label: "View",
+                name: "Editor",
+                text: "Step 1 of 2",
+              };
             if (data.prompt === "minimize the window")
               return {
                 kind: "window",
@@ -45,6 +59,20 @@ async function desktop(page: Page) {
             if (!data.allow.launch) throw "Disabled in Permissions";
             return { kind: "launch", app: "Calculator" };
           }
+          if (
+            cmd === "approve" &&
+            data.step === 0 &&
+            requests.some(
+              (r) => r.data?.prompt === "click View then click Zoom",
+            )
+          )
+            return {
+              kind: "click",
+              label: "Zoom",
+              name: "Editor",
+              step: 1,
+              text: "Step 2 of 2",
+            };
           if (cmd === "approve")
             return requests.some(
               (r) =>
@@ -269,4 +297,66 @@ test("a window command runs once and collapses back to the bar", async ({
   await expect(button(page, "Keyboard")).toBeVisible();
   expect(await count(page, "approve")).toBe(1);
   expect(await count(page, "speech")).toBe(0);
+});
+
+async function typeRequest(page: Page, request: string) {
+  await button(page, "Keyboard").click();
+  await page.getByLabel("Task", { exact: true }).fill(request);
+  await button(page, "Submit task").click();
+}
+test("leaving Guide only never executes a request or grants access", async ({
+  page,
+}) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Assistant menu").click();
+  await button(page, "Guide only").click();
+  await button(page, "Close").click();
+  await typeRequest(page, "turn off guide mode");
+  await expect(button(page, "Keyboard")).toBeVisible();
+  expect(
+    await page.evaluate(() => JSON.parse(localStorage.defri2)),
+  ).toMatchObject({ guide: false, window: false });
+  expect(await count(page, "plan")).toBe(0);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("model window proposals always wait for approval and default to animated travel", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await typeRequest(page, "show me the next section");
+  await expect(button(page, "Approve once")).toBeVisible();
+  expect(await count(page, "approve")).toBe(0);
+  await button(page, "Approve once").click();
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).requests.find((r: any) => r.cmd === "approve").data
+          .speed,
+    ),
+  ).toBe(100);
+});
+test("a fresh review is needed for the next observed control", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await typeRequest(page, "click View then click Zoom");
+  await expect(page.locator(".detail")).toContainText("View");
+  await button(page, "Approve once").click();
+  await expect(page.locator(".detail")).toContainText("Zoom");
+  expect(await count(page, "approve")).toBe(1);
+  await button(page, "Approve once").click();
+  await expect.poll(() => count(page, "approve")).toBe(2);
+  expect(
+    await page.evaluate(() =>
+      (window as any).requests
+        .filter((r: any) => r.cmd === "approve")
+        .map((r: any) => r.data.step),
+    ),
+  ).toEqual([0, 1]);
 });

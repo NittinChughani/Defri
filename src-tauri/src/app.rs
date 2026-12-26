@@ -1,5 +1,5 @@
 use crate::{
-    core::{quick, Action, Gate, Permissions, Result},
+    core::{Action, Gate, Permissions, Result, WindowOp},
     desktop::{self, Target},
 };
 use crate::{model, packs, stream::Worker};
@@ -12,19 +12,46 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
+struct Timings(std::collections::VecDeque<serde_json::Value>);
+impl Timings {
+    fn record(&mut self, stage: &str, d: std::time::Duration, ok: bool) {
+        if self.0.len() >= 64 {
+            self.0.pop_front();
+        }
+        self.0
+            .push_back(json!({"stage":stage,"ms":d.as_millis() as u64,"ok":ok}));
+    }
+}
+struct RecentScroll {
+    when: std::time::Instant,
+    window: Target,
+    direction: WindowOp,
+}
+struct Pending {
+    step: usize,
+    id: u64,
+    steps: Vec<Action>,
+    target: Option<Target>,
+    background: bool,
+}
+#[derive(Default)]
 struct Session {
     gate: Gate,
+    busy: AtomicBool,
+    timings: Mutex<Timings>,
+    recent: Mutex<Option<RecentScroll>>,
     active: Mutex<Option<Target>>,
     decoder: Mutex<Option<Worker>>,
     downloading: AtomicBool,
     cancel_download: AtomicBool,
     inference: Mutex<Option<tokio::task::AbortHandle>>,
-    pending: Mutex<Option<(u64, Action, Option<Target>)>>,
+    pending: Mutex<Option<Pending>>,
     keys: Mutex<[bool; 2]>,
     overlay: Mutex<Option<tauri::WebviewWindow>>,
 }
 #[tauri::command]
 fn stop(state: State<Session>) {
+    state.busy.store(false, Ordering::Release);
     begin(state, None);
 }
 #[tauri::command]
@@ -34,6 +61,7 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     }
     let mut task = state.inference.lock().unwrap();
     let id = state.gate.start();
+    state.busy.store(window.is_some(), Ordering::Release);
     *state.active.lock().unwrap() = if window == Some(true) {
         desktop::window::foreground()
     } else {
@@ -131,9 +159,17 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
         state.gate.check(token)?;
 
         let engine = lock.as_mut().unwrap();
+        let start = std::time::Instant::now();
         let result = engine.push(token, audio, end);
+        if end || result.is_err() {
+            state
+                .timings
+                .lock()
+                .unwrap()
+                .record("speech", start.elapsed(), result.is_ok());
+        }
         if state.gate.check(token).is_err() || result.is_err() {
-            engine.reset();
+            lock.take();
         }
         state.gate.check(token)?;
         result
@@ -250,7 +286,7 @@ async fn hardware(state: State<'_, Session>) -> Result<Value> {
     sys.refresh_memory();
     sys.refresh_cpu_all();
     Ok(
-        json!({"ram":sys.total_memory(),"available":sys.available_memory(),"cpu":sys.cpus().first().map(|c|c.brand()),"threads":sys.cpus().len(),"keys":*state.keys.lock().unwrap()}),
+        json!({"timings":state.timings.lock().unwrap().0,"ram":sys.total_memory(),"available":sys.available_memory(),"cpu":sys.cpus().first().map(|c|c.brand()),"threads":sys.cpus().len(),"keys":*state.keys.lock().unwrap()}),
     )
 }
 #[tauri::command]
@@ -276,45 +312,101 @@ async fn plan(
     if prompt.trim().is_empty() || prompt.len() > 6000 {
         return Err("Use a shorter instruction.".into());
     }
-    let action = if let Some(a) = quick(&prompt).filter(|_| !guide) {
-        a
+    let request = crate::route::Request::new(&prompt);
+    let background = request.background;
+    let active = session.active.lock().unwrap().clone();
+    let recent = session.recent.lock().unwrap().take();
+    let direct = if request.follow_up() && !guide {
+        let previous = recent
+            .filter(|r| {
+                r.when.elapsed().as_secs() < 20
+                    && target.as_ref().or(active.as_ref()) == Some(&r.window)
+            })
+            .ok_or("Say which direction to scroll in this window.")?;
+        Some(vec![Action::Window {
+            op: previous.direction,
+        }])
+    } else {
+        request.direct()?
+    };
+    if guide && direct.is_some() {
+        return Ok(
+            json!({"kind":"answer","text":"Guide only is on. Say “turn off guide mode” or switch off Guide only in Access, then repeat the command."}),
+        );
+    }
+    let planning = !guide && !request.advisory() && direct.is_none();
+    let steps = if let Some(steps) = direct.filter(|_| !guide) {
+        steps
     } else {
         let installed = pack_status(app.clone())?;
         if !installed[1] {
-            return Err("I didn’t recognize a command. Try “minimize the window” or add Guidance in Settings → Downloads for questions.".into());
+            return Err("The local model is missing. Install the full version of Defri.".into());
         }
         if image && !installed[2] {
-            return Err("Add Vision in Settings → Downloads or turn off the snapshot.".into());
+            return Err(
+                "Vision is missing. Repair the installation or turn off the snapshot.".into(),
+            );
         }
+        // Content is read only from a window attached by the user. Prefer
+        // accessibility and never send OCR text as a clickable control.
         let (labels, pixels) = if let Some(t) = target.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                desktop::observe(&t, &handle.state::<Session>().gate, id, image, area)
+                let gate = &handle.state::<Session>().gate;
+                if planning && image && area == desktop::Area::Whole {
+                    let local = desktop::observe(&t, gate, id, false, area)?;
+                    if !local.0.is_empty() {
+                        return Ok(local);
+                    }
+                }
+                desktop::observe(&t, gate, id, image, area)
             })
             .await
-            .map_err(|e| e.to_string())??
+            .map_err(err)??
         } else {
             (vec![], None)
         };
+        let menu = planning.then(|| crate::route::Menu::new(&labels));
+        let prompt = if planning { request.words } else { prompt };
         let task = {
             let mut current = session.inference.lock().unwrap();
             session.gate.check(id)?;
-            let handle =
-                tauri::async_runtime::spawn(model::infer(root(&app)?, prompt, labels, pixels));
+            let path = root(&app)?;
+            let handle = tauri::async_runtime::spawn(async move {
+                let answer = model::run(path, prompt, labels, pixels, menu.as_ref()).await?;
+                match (&menu, &answer) {
+                    (Some(options), Action::Answer { text }) => options.parse(text),
+                    _ => Ok(vec![answer]),
+                }
+            });
             *current = Some(handle.inner().abort_handle());
             handle
         };
+        let start = std::time::Instant::now();
         let response = task.await;
+        session.timings.lock().unwrap().record(
+            "plan",
+            start.elapsed(),
+            matches!(&response, Ok(Ok(_))),
+        );
         let mut current = session.inference.lock().unwrap();
         session.gate.check(id)?;
         current.take();
-        response.map_err(|e| e.to_string())??
+        response.map_err(err)??
     };
-    action.validate()?;
-    if matches!(action, Action::Window { .. } | Action::Switch { .. }) && !allow.window {
-        return Err("Enable Window access in Settings → Access to control your active app.".into());
+    crate::route::validate_sequence(&steps)?;
+    for step in &steps {
+        if matches!(step, Action::Window { .. } | Action::Switch { .. }) && !allow.window {
+            return Err(
+                "Enable Window access in Settings → Access to control your active app.".into(),
+            );
+        }
+        allow.check(step)?;
+        if background && !crate::route::background_supported(step) {
+            return Err("This needs foreground control. No action was taken.".into());
+        }
     }
-    allow.check(&action)?;
+    let action = steps[0].clone();
     let mut response = serde_json::to_value(&action).map_err(err)?;
     if let Action::Switch { app: requested } = &action {
         let chosen = if let Some(t) = target {
@@ -337,43 +429,90 @@ async fn plan(
         target = Some(chosen);
     }
     if let Action::Window { op } = &action {
-        let chosen = desktop::window::resolve(*op, target, session.active.lock().unwrap().clone())?;
+        let chosen = desktop::window::resolve(*op, target, active.clone())?;
         response["name"] = json!(chosen.title);
-        response["instant"] = json!(op.instant());
+        response["instant"] = json!(
+            !planning
+                && steps
+                    .iter()
+                    .all(|a| matches!(a,Action::Window{op} if op.instant()))
+        );
         target = Some(chosen);
     }
     if matches!(
         action,
         Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. }
-    ) && target.is_none()
-    {
-        return Err("Attach a supported app window first.".into());
+    ) {
+        if target.is_none() && allow.window && !background && !planning {
+            target = active
+                .filter(|t| t.app != "Window" && desktop::window::foreground().as_ref() == Some(t));
+        }
+        let t = target
+            .as_ref()
+            .ok_or("Attach a supported app window first.")?;
+        response["name"] = json!(t.title);
+    }
+    if matches!(action, Action::Click { .. }) && steps.len() > 1 {
+        response["text"] = json!(format!(
+            "Step 1 of {}. Each click requires approval.",
+            steps.len()
+        ));
+    } else if steps.len() > 1 {
+        response["text"] = json!(steps
+            .iter()
+            .map(crate::route::description)
+            .collect::<Vec<_>>()
+            .join(" → "));
+        response["op"] = Value::Null;
+    }
+    if background {
+        response["text"] = json!(format!(
+            "Background · {}",
+            response["text"].as_str().unwrap_or("Keep pointer in place")
+        ));
     }
     let mut pending = session.pending.lock().unwrap();
     session.gate.check(id)?;
     if !matches!(action, Action::Answer { .. }) {
-        *pending = Some((id, action.clone(), target))
+        *pending = Some(Pending {
+            step: 0,
+            id,
+            steps,
+            target,
+            background,
+        });
     }
     Ok(response)
 }
 #[tauri::command]
-async fn approve(app: AppHandle, id: u64, speed: u32) -> Result<String> {
+async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>) -> Result<Value> {
     let state = app.state::<Session>();
-    let (_, action, target) = {
+    let Pending {
+        steps,
+        target,
+        background,
+        step: index,
+        ..
+    } = {
         let mut pending = state.pending.lock().unwrap();
         state.gate.check(id)?;
-        pending
-            .take()
-            .filter(|(token, _, _)| *token == id)
-            .ok_or("This review expired.")?
+        if !pending
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.step == step.unwrap_or(0))
+        {
+            return Err("This review expired.".into());
+        }
+        pending.take().unwrap()
     };
-    if let Action::Focus { label } = action {
-        return reticle(app, id, target.ok_or("Select a window first.")?, label).await;
+    if let Action::Focus { label } = steps[0].clone() {
+        return reticle(app, id, target.ok_or("Select a window first.")?, label)
+            .await
+            .map(Value::String);
     }
     tauri::async_runtime::spawn_blocking(move || {
         let session = app.state::<Session>();
         session.gate.check(id)?;
-        let dir = if matches!(action, Action::Note { .. }) {
+        let dir = if matches!(steps[0], Action::Note { .. }) {
             Some(
                 app.dialog()
                     .file()
@@ -386,7 +525,74 @@ async fn approve(app: AppHandle, id: u64, speed: u32) -> Result<String> {
         } else {
             None
         };
-        desktop::execute(action, target, dir, speed, &session.gate, id)
+        let mut results = Vec::new();
+        for (i, action) in steps.iter().enumerate().skip(index) {
+            session.gate.check(id)?;
+            if i > index {
+                let t = target.as_ref().ok_or("Missing window.")?;
+                if let Action::Click { label } = action {
+                    desktop::wait_control(t, label, &session.gate, id)
+                        .map_err(|e| format!("{i} clicks sent. {e}"))?;
+                    let mode = if background { "Background · " } else { "" };
+                    let review = json!({"kind":"click","label":label,"name":t.title,"step":i,
+                        "text":format!("{mode}Step {} of {}", i+1,steps.len())});
+                    let mut pending = session.pending.lock().unwrap();
+                    session.gate.check(id)?;
+                    *pending = Some(Pending {
+                        step: i,
+                        id,
+                        steps,
+                        target,
+                        background,
+                    });
+                    return Ok(review);
+                }
+                if !background && desktop::window::foreground().as_ref() != Some(t) {
+                    return Err(format!("{i} steps finished. The active window changed."));
+                }
+            }
+            let start = std::time::Instant::now();
+            let result = desktop::execute(
+                background,
+                action.clone(),
+                target.clone(),
+                dir.clone(),
+                speed,
+                &session.gate,
+                id,
+            );
+            session
+                .timings
+                .lock()
+                .unwrap()
+                .record("execute", start.elapsed(), result.is_ok());
+            match result {
+                Ok(message) => results.push(message),
+                Err(e) if !results.is_empty() => {
+                    return Err(format!(
+                        "{} steps finished. Stopped because {e}",
+                        results.len()
+                    ))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let (
+            Some(Action::Window {
+                op: direction @ (WindowOp::Down | WindowOp::Up),
+            }),
+            Some(window),
+        ) = (steps.last(), target)
+        {
+            let mut recent = session.recent.lock().unwrap();
+            session.gate.check(id)?;
+            *recent = Some(RecentScroll {
+                when: std::time::Instant::now(),
+                window,
+                direction: *direction,
+            });
+        }
+        Ok(Value::String(results.join(" · ")))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -407,6 +613,27 @@ pub fn run() {
                     w.hwnd()?.0,
                 ));
             }
+            let owner = app.handle().clone();
+            std::thread::spawn(move || {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+                let mut pressed = false;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if !owner.state::<Session>().busy.load(Ordering::Acquire) {
+                        pressed = false;
+                        continue;
+                    }
+                    let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
+                    if down && !pressed {
+                        let session = owner.state::<Session>();
+                        if session.busy.load(Ordering::Acquire) {
+                            stop(owner.state());
+                            let _ = owner.emit("halt", ());
+                        }
+                    }
+                    pressed = down;
+                }
+            });
             let toggle = app
                 .global_shortcut()
                 .on_shortcut("Ctrl+Shift+Space", |app, _, e| {

@@ -332,9 +332,14 @@ pub fn check_installed(root: &Path, wav: &Path) -> Result<()> {
             worker.push(index as u64, STANDARD.encode(chunk), false)?;
         }
         let text = worker.push(index as u64, String::new(), true)?;
-        let expected = if index == 0 { "calculator" } else { "minimize" };
-        if !text.to_lowercase().contains(expected) {
-            return Err(format!("Unexpected speech result: {text}"));
+        use crate::{core::Action, route::Request};
+        let steps = Request::new(&text)
+            .direct()?
+            .ok_or("Speech did not route.")?;
+        match (index, steps.as_slice()) {
+            (0, [Action::Launch { app }]) if app == "Calculator" => {}
+            (1, [Action::Window { op }]) => crate::desktop::window::exercise_minimize(*op)?,
+            _ => return Err(format!("Unexpected speech result: {text}")),
         }
     }
     Ok(())

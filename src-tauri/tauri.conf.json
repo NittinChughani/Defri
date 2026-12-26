@@ -1,6 +1,6 @@
 {
   "productName": "Defri",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "identifier": "com.nittinchughani.defri",
   "build": {
     "beforeDevCommand": "npm run dev",

@@ -1,5 +1,5 @@
 use crate::core::{Action, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
     net::TcpListener,
@@ -159,12 +159,21 @@ fn parse(data: &Value) -> Result<Action> {
         .trim();
     Ok(Action::Answer { text: text.into() })
 }
-pub async fn infer(
-    root: PathBuf,
-    prompt: String,
-    labels: Vec<String>,
-    pixels: Option<Vec<u8>>,
-) -> Result<Action> {
+#[cfg(not(windows))]
+type Job = ();
+struct Engine {
+    child: Child,
+    _job: Job,
+    client: reqwest::Client,
+    base: String,
+    key: String,
+    alias: String,
+    vision: bool,
+    last: std::time::Instant,
+}
+static ENGINE: tokio::sync::Mutex<Option<Engine>> = tokio::sync::Mutex::const_new(None);
+
+async fn start(root: PathBuf, vision: bool) -> Result<Engine> {
     let dir = root.join("vision");
     let port = TcpListener::bind("127.0.0.1:0")
         .map_err(err)?
@@ -200,7 +209,7 @@ pub async fn infer(
         r#"{"enable_thinking":false}"#,
     ])
     .env("LLAMA_API_KEY", &key);
-    if pixels.is_some() {
+    if vision {
         cmd.args(["--mmproj", "projector.gguf"]);
     }
     let mut child = cmd
@@ -243,11 +252,69 @@ pub async fn infer(
     .await
     .map_err(|_| "The local model took too long to load.")?;
     ready?;
-    let mut body = request(&prompt, labels, pixels);
-    body["model"] = json!(alias);
-    let response = client
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(key)
+    Ok(Engine {
+        child,
+        _job,
+        client,
+        base,
+        key,
+        alias,
+        vision,
+        last: std::time::Instant::now(),
+    })
+}
+#[cfg(test)]
+pub async fn infer(
+    root: PathBuf,
+    prompt: String,
+    labels: Vec<String>,
+    pixels: Option<Vec<u8>>,
+) -> Result<Action> {
+    run(root, prompt, labels, pixels, None).await
+}
+pub async fn run(
+    root: PathBuf,
+    prompt: String,
+    labels: Vec<String>,
+    pixels: Option<Vec<u8>>,
+    menu: Option<&crate::route::Menu>,
+) -> Result<Action> {
+    let vision = pixels.is_some();
+    let mut cache = ENGINE.lock().await;
+    // Take ownership while busy. Cancelling the future drops the process and
+    // its Windows job immediately, including a request still decoding.
+    let mut engine = match cache.take() {
+        Some(mut e) if e.vision == vision => {
+            if e.child.try_wait().map_err(err)?.is_none() {
+                e
+            } else {
+                start(root, vision).await?
+            }
+        }
+        _ => start(root, vision).await?,
+    };
+    // The numbered controls already contain their names. Avoid sending
+    // duplicate, untrusted labels in the context window.
+    let mut body = request(
+        &prompt,
+        if menu.is_some() {
+            labels
+                .into_iter()
+                .filter(|l| l.starts_with("Visible text:"))
+                .collect()
+        } else {
+            labels
+        },
+        pixels,
+    );
+    if let Some(menu) = menu {
+        menu.constrain(&mut body);
+    }
+    body["model"] = json!(engine.alias);
+    let response = engine
+        .client
+        .post(format!("{}/chat/completions", engine.base))
+        .bearer_auth(&engine.key)
         .json(&body)
         .send()
         .await
@@ -259,7 +326,16 @@ pub async fn infer(
         ));
     }
     let data = response.json::<Value>().await.map_err(err)?;
-    let _ = child.kill().await;
+    engine.last = std::time::Instant::now();
+    let stamp = engine.last;
+    *cache = Some(engine);
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(90)).await;
+        let mut slot = ENGINE.lock().await;
+        if slot.as_ref().is_some_and(|e| e.last == stamp) {
+            slot.take();
+        }
+    });
     parse(&data)
 }
 #[cfg(test)]
@@ -339,6 +415,25 @@ mod tests {
             ))
             .unwrap();
         act.validate().unwrap();
+        let menu = crate::route::Menu::new(&[]);
+        let planned = rt
+            .block_on(run(
+                root.clone(),
+                "Minimize this window".into(),
+                vec![],
+                None,
+                Some(&menu),
+            ))
+            .unwrap();
+        let Action::Answer { text } = planned else {
+            panic!("unexpected planner response")
+        };
+        assert_eq!(
+            menu.parse(&text).unwrap(),
+            vec![Action::Window {
+                op: crate::core::WindowOp::Minimize
+            }]
+        );
         let image = include_bytes!("../../public/touch.png");
         let answer = rt
             .block_on(infer(

@@ -15,6 +15,7 @@ pub enum Action {
     Window { op: WindowOp },
     Switch { app: String },
     Browse { url: String },
+    Browser { app: String, url: String },
     Note { name: String, text: String },
     Inspect {},
     Click { label: String },
@@ -39,10 +40,21 @@ pub enum WindowOp {
     NewTab,
     Back,
     Forward,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Top,
+    Bottom,
+    Reload,
+    Reopen,
+    Shrink,
 }
 impl WindowOp {
     pub fn instant(self) -> bool {
-        !matches!(self, Self::Close | Self::Back | Self::Forward)
+        !matches!(
+            self,
+            Self::Close | Self::Back | Self::Forward | Self::Reload | Self::Reopen
+        )
     }
     pub fn navigation(self) -> bool {
         matches!(
@@ -54,6 +66,13 @@ impl WindowOp {
                 | Self::NewTab
                 | Self::Back
                 | Self::Forward
+                | Self::ZoomIn
+                | Self::ZoomOut
+                | Self::ZoomReset
+                | Self::Top
+                | Self::Bottom
+                | Self::Reload
+                | Self::Reopen
         )
     }
 }
@@ -75,6 +94,7 @@ impl Permissions {
             Action::Window { .. } | Action::Switch { .. } => self.window,
             Action::Launch { .. } => self.launch,
             Action::Browse { .. } => self.browse,
+            Action::Browser { .. } => self.browse && self.launch,
             Action::Note { .. } => self.note,
             Action::Inspect {} | Action::Focus { .. } => self.inspect,
             Action::Click { .. } => self.inspect && self.click,
@@ -102,6 +122,11 @@ impl Action {
             ),
             Self::Launch { app } => matches!(app.as_str(), "Notepad" | "Calculator" | "Settings"),
             Self::Browse { url } => safe_site(url),
+            Self::Browser { app, url } => {
+                matches!(app.as_str(), "Browser" | "Chrome" | "Edge" | "Firefox")
+                    && safe_site(url)
+                    && url.starts_with("https://www.google.com/")
+            }
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
             Self::Inspect {} | Self::Window { .. } => true,
             Self::Click { label } | Self::Focus { label } => {

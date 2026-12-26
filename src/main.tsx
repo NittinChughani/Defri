@@ -50,6 +50,7 @@ const titles = {
   switch: "Switch to app",
   launch: "Launch app",
   browse: "Open website",
+  browser: "Open in browser",
   type: "Type in blank Notepad",
   note: "Create a new note",
   inspect: "Inspect controls",
@@ -58,6 +59,7 @@ const titles = {
   answer: "Guidance",
 };
 type Plan = {
+  step?: number;
   kind: keyof typeof titles;
   op?: string;
   instant?: boolean;
@@ -241,6 +243,9 @@ function App() {
   const summon = useRef(() => {}),
     up = useRef(() => {}),
     panic = useRef(() => {});
+  useEffect(() => {
+    if (native && screen === "idle") void invoke("stop").catch(() => {});
+  }, [screen]);
   function stopLoop() {
     repeat(false);
     looping.current = false;
@@ -395,7 +400,7 @@ function App() {
     if (looping.current && now === seq.current)
       window.setTimeout(() => {
         if (looping.current && now === seq.current) void listenNow(false, true);
-      }, 700);
+      }, 280);
   }
   async function done(
     title: string,
@@ -436,6 +441,17 @@ function App() {
     }
     if (expected === undefined) invalidate();
     const now = seq.current;
+    if (/^turn off guide (mode|only)[.!]?$/i.test(value.trim())) {
+      stopLoop();
+      patch({ guide: false });
+      say("Guide only is off");
+      write("");
+      view("receipt");
+      window.setTimeout(() => {
+        if (seq.current === now) view("idle");
+      }, 1050);
+      return;
+    }
     write(value);
     say(prefs.guide ? "Looking for an answer" : "Working on it");
     view("waiting");
@@ -510,10 +526,17 @@ function App() {
     view("waiting");
     say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string>("approve", {
+      const detail = await invoke<string | Plan>("approve", {
         id: id.current,
+        step: plan.step ?? 0,
         speed: prefs.motion ? prefs.speed : 0,
       });
+      if (now !== seq.current) return;
+      if (typeof detail !== "string") {
+        propose(detail);
+        view("review");
+        return;
+      }
       void done(titles[plan.kind], detail, now);
     } catch (e) {
       if (now === seq.current) error(e);
@@ -1030,7 +1053,7 @@ function App() {
                 ? hw.cpu + " · " + Math.round(hw.ram / 1073741824) + " GB RAM"
                 : "Windows desktop"}
               <br />
-              Defri 0.3 · Offline voice controls
+              Defri 0.4 · Offline voice controls
             </p>
           </>
         )}
@@ -1395,6 +1418,14 @@ function App() {
               {plan.op
                 ? (
                     {
+                      shrink: "Resize window",
+                      zoomin: "Zoom in",
+                      zoomout: "Zoom out",
+                      zoomreset: "Reset zoom",
+                      top: "Top of page",
+                      bottom: "Bottom of page",
+                      reload: "Reload page",
+                      reopen: "Reopen tab",
                       close: "Close window",
                       minimize: "Minimize window",
                       maximize: "Maximize window",
