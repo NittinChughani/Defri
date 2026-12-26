@@ -39,6 +39,18 @@ pub fn remember_activation(h: HWND) {
         let _ = SetWindowSubclass(h, Some(event), 77, 0);
     }
 }
+// Only compare the desktop session's most recent input timestamp. No
+// keyboard content, mouse coordinates or input history are collected.
+pub fn last_input() -> Result<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut info) }
+        .ok()
+        .map_err(|e| e.to_string())?;
+    Ok(info.dwTime)
+}
 pub fn foreground() -> Option<Target> {
     unsafe {
         let h = GetForegroundWindow();
@@ -288,7 +300,13 @@ pub fn control(
             return navigate(op, &t, h, gate, id, speed, background);
         }
         if background {
-            if !matches!(op, Left | Right | Shrink | Center) || IsZoomed(h).as_bool() {
+            let supported = match op {
+                Minimize => true,
+                Restore => was_minimized,
+                Left | Right | Shrink | Center => !IsZoomed(h).as_bool(),
+                _ => false,
+            };
+            if !supported {
                 return Err("This operation needs foreground control. Nothing was changed.".into());
             }
         } else if speed > 0 && !was_minimized {
@@ -318,11 +336,14 @@ pub fn control(
             return Err("This window does not support that change.".into());
         }
         let show = match op {
+            Minimize if background => SW_SHOWMINNOACTIVE,
+            Restore if background => SW_SHOWNOACTIVATE,
             Minimize => SW_MINIMIZE,
             Maximize => SW_MAXIMIZE,
             _ => SW_RESTORE,
         };
-        if !background && !ShowWindowAsync(h, show).as_bool() {
+        if (!background || matches!(op, Minimize | Restore)) && !ShowWindowAsync(h, show).as_bool()
+        {
             return Err("Windows declined the request.".into());
         }
         for _ in 0..60 {
@@ -423,14 +444,7 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
             return SetCursorPos(point.x, point.y).map_err(|e| e.to_string());
         }
         let start = previous;
-        let mut input = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            ..Default::default()
-        };
-        GetLastInputInfo(&mut input)
-            .ok()
-            .map_err(|e| e.to_string())?;
-        let last = input.dwTime;
+        let last = last_input()?;
         let distance = ((point.x - start.x) as f64).hypot((point.y - start.y) as f64);
         let duration = (0.13 + distance / 5200.).min(0.47) * 100. / speed.clamp(50, 200) as f64;
         let clock = std::time::Instant::now();
@@ -438,11 +452,8 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
             gate.check(id)?;
             let mut actual = POINT::default();
             GetCursorPos(&mut actual).map_err(|e| e.to_string())?;
-            GetLastInputInfo(&mut input)
-                .ok()
-                .map_err(|e| e.to_string())?;
             if actual != previous
-                || input.dwTime != last
+                || last_input()? != last
                 || GetForegroundWindow() != h
                 || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
             {
@@ -564,7 +575,9 @@ mod tests {
             pt
         };
         let before = cursor();
-        control(WindowOp::Center, target.clone(), 100, &gate, id, true).unwrap();
+        for op in [WindowOp::Center, WindowOp::Minimize, WindowOp::Restore] {
+            control(op, target.clone(), 100, &gate, id, true).unwrap();
+        }
         assert_eq!(cursor(), before);
         assert!(control(WindowOp::NextTab, target.clone(), 100, &gate, id, true).is_err());
         let mut wrong = target.clone();

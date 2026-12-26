@@ -525,7 +525,7 @@ pub fn background_supported(a: &Action) -> bool {
     matches!(
         a,
         Action::Window {
-            op: Up | Down | Left | Right | Shrink | Center
+            op: Up | Down | Left | Right | Shrink | Center | Minimize | Restore
         } | Action::Click { .. }
             | Action::Inspect {}
     )
@@ -594,6 +594,8 @@ mod tests {
         }
         assert!(!Request::new("scroll down").background);
         assert!(!background_supported(&window(NextTab)));
+        assert!(background_supported(&window(Minimize)));
+        assert!(background_supported(&window(Restore)));
         assert!(Request::new("a little more").follow_up());
         assert!(!Request::new("again and open notepad").follow_up());
     }

@@ -29,9 +29,9 @@ Enable **Window access**, switch to the app you want to control and press **Ctrl
 | “Open Chrome and search for weather in Islamabad” | Review the browser and encoded Google search URL. Opening it uses the network. |
 | “Zoom in”, “Scroll to the bottom”, “Reopen the last tab” | Use browser shortcuts. Reopening a tab requires review. |
 
-An explicitly attached window takes priority. Defri skips its own window, checks the app and title and stops if the target changes. By default the pointer glides to verified standard title buttons, scroll targets and named controls. Custom title bars use native window commands directly. Change pointer speed in **Settings → Display**. Move the mouse or press a key during pointer travel to take over.
+An explicitly attached window takes priority. Defri skips its own window, checks the app and title and stops if the target changes. By default the pointer glides to verified standard title buttons, scroll targets and named controls. Custom title bars use native window commands directly. Change pointer speed in **Settings → Display**. Move the mouse or press a key during pointer travel or foreground action planning to take over.
 
-Say “scroll down in the background” or “in the background click Back” for one request without moving the pointer. Background operation supports visible scroll areas, positioning normal windows and invoking accessible controls in an attached window. An app may react by focusing itself. Defri rejects unsupported background actions instead of switching to foreground control.
+Say “scroll down in the background” or “in the background click Back” for one request without moving the pointer. Background operation supports minimizing windows, restoring minimized windows, visible scroll areas, positioning normal windows and invoking accessible controls in an attached window. An app may react by focusing itself. Defri rejects unsupported background actions instead of switching to foreground control.
 
 | Control | What it does |
 | --- | --- |

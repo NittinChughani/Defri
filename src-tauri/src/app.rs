@@ -416,6 +416,26 @@ async fn plan(
             handle
         };
         let start = std::time::Instant::now();
+        // Let the initiating keystroke or mouse button settle. Yield to new
+        // input during foreground planning, never while reviewing a proposal.
+        if planning && allow.window && !background {
+            let mut last = None;
+            while !task.inner().is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                session.gate.check(id)?;
+                if start.elapsed().as_millis() < 160 {
+                    continue;
+                }
+                let input = desktop::window::last_input();
+                if input.is_err()
+                    || last.is_some_and(|previous| input.as_ref().ok() != Some(&previous))
+                {
+                    task.inner().abort();
+                    return Err("You took control. Nothing was run.".into());
+                }
+                last = input.ok();
+            }
+        }
         let response = task.await;
         session.timings.lock().unwrap().record(
             "plan",
