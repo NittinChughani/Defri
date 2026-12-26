@@ -119,8 +119,37 @@ impl Request {
         if self.advisory() && !s.starts_with("search ") && !s.starts_with("google ") && !s.starts_with("look up ") {
             return Ok(None);
         }
+        for ending in [" کھولو", " کھول دو", " کھولیں", " kholo", " khol do"] {
+            if let Some(name) = s.strip_suffix(ending) {
+                let app = match name {
+                    "ری سائیکل بن" => "recycle bin",
+                    "یوٹیوب" | "یو ٹیوب" => "youtube",
+                    "انسٹاگرام" => "instagram",
+                    "کیلکولیٹر" => "calculator",
+                    "ڈاؤن لوڈز" => "downloads",
+                    "کروم" => "chrome",
+                    "سیٹنگز" => "settings",
+                    "نوٹ پیڈ" => "notepad",
+                    other if !other.is_empty() && !other.contains(" and ") && !other.contains(" then ") => other,
+                    _ => return Err("Please name one app.".into()),
+                };
+                let phrase = format!("open {app}");
+                if let Some(action) = web(&phrase, &phrase)?.filter(independent) {
+                    return Ok(Some(vec![action]));
+                }
+                return Err("I couldn’t match that destination.".into());
+            }
+        }
+        if matches!(s.as_str(), "empty recycle bin" | "empty the recycle bin" | "clear recycle bin" | "clear the recycle bin") {
+            return Err("Defri can open the Recycle Bin. Empty it manually in Windows.".into());
+        }
         if let Some((op,_)) = self.named_window() {
             return Ok(Some(vec![Action::Window {op}]));
+        }
+        // A search or dictation can contain "and then" as literal data.
+        // Only combine independent, explicitly named launches. Plan all first.
+        if let Some(actions) = launches(&s, p)? {
+            return Ok(Some(actions));
         }
         if let Some(a) = web(&s, p)? {
             return Ok(Some(vec![a]));
@@ -185,7 +214,9 @@ impl Request {
         if matches!(words.as_str(), "stop" | "cancel" | "never mind" | "nevermind" | "turn off guide mode" | "turn off guide only") {
             return false;
         }
-        uncertain || matches!(self.direct().ok().flatten().as_deref(), Some([Action::Installed {..}])) || (!self.advisory() && !self.follow_up() && !matches!(self.direct(),Ok(Some(_))))
+        let direct = self.direct();
+        if uncertain { return true; }
+        !self.advisory() && !self.follow_up() && !matches!(direct, Ok(Some(_)))
     }
     pub fn follow_up(&self) -> bool {
         matches!(
@@ -248,7 +279,12 @@ pub fn reconcile(first: &str, second: &str) -> Result<String> {
         return Err("The two readings disagree. Check the words before continuing.".into());
     }
     if let Some(old) = original {
-        if a.named_window() != b.named_window() || revised.as_ref() != Some(&old) {
+        let same_note = matches!((old.as_slice(), revised.as_deref()),
+            ([Action::Note {text: x, ..}], Some([Action::Note {text: y, ..}])) if x == y);
+        let same_search = matches!((old.as_slice(), revised.as_deref()),
+            ([Action::Browser {app: x, url: u}], Some([Action::Browser {app: y, url: v}]))
+                if x == y && is_search(u) && u.eq_ignore_ascii_case(v));
+        if a.named_window() != b.named_window() || (!same_search && !same_note && revised.as_ref() != Some(&old)) {
             return Err("I heard two different commands. Nothing was run.".into());
         }
     } else if a.launch_intent() && !matches!(revised.as_deref(),
@@ -308,6 +344,14 @@ fn single(p: &str) -> Option<Action> {
         "scroll up a bit" | "scroll up a little" | "go up a bit" | "move up the page" => Up,
         "go to the next tab" | "switch to next tab" => NextTab,
         "go to the previous tab" | "switch to previous tab" => PreviousTab,
+        "click the search bar" | "click on the search bar" | "click search bar"
+        | "focus the search bar" | "select the search box" | "go to the search bar"
+        | "click the search box" | "focus search" => return Some(Action::SearchField { submit: false }),
+        "press enter" | "hit enter" | "submit the search" => return Some(Action::SearchField { submit: true }),
+        "focus the address bar" | "click the address bar" | "open the address bar"
+        | "select the address bar" | "go to the address bar" | "address bar"
+        | "focus the browser search bar" | "click the browser search bar" => AddressBar,
+        "find on page" | "find in page" | "open find" | "find on this page" => Find,
         "zoom in" | "increase zoom" => ZoomIn,
         "zoom out" | "decrease zoom" => ZoomOut,
         "reset zoom" | "actual size" => ZoomReset,
@@ -373,12 +417,25 @@ const SITES: &[(&str, &str)] = &[
     ("stack overflow", "stackoverflow.com"), ("outlook", "outlook.live.com"),
 ];
 
+const GOOGLE: &str = "https://www.google.com/search?q=";
+const YOUTUBE: &str = "https://www.youtube.com/results?search_query=";
+const GITHUB: &str = "https://github.com/search?q=";
+const ENGINES: &[(&str, &str)] = &[
+    ("youtube", YOUTUBE), ("you tube", YOUTUBE), ("google", GOOGLE),
+    ("github", GITHUB), ("git hub", GITHUB),
+];
+
+fn is_search(url: &str) -> bool {
+    ENGINES.iter().any(|(_, base)| url.strip_prefix(*base).is_some_and(|q|
+        !q.is_empty() && q.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(&b))))
+}
+
 pub fn routine(a: &Action) -> bool {
     match a {
         Action::Launch { .. } | Action::Installed { .. } | Action::Switch { .. } | Action::Focus { .. }
-        | Action::Inspect {} => true,
+        | Action::Inspect {} | Action::SearchField {submit: false} => true,
         Action::Browse { url } | Action::Browser { url, .. } =>
-            SITES.iter().any(|(_, host)| url == &format!("https://{host}/")),
+            is_search(url) || SITES.iter().any(|(_, host)| url == &format!("https://{host}/")),
         Action::Window {op} => op.instant(),
         _ => false,
     }
@@ -403,6 +460,37 @@ fn destination(name: &str, browser: &str) -> Result<Action> {
     };
     action.validate()?;
     Ok(action)
+}
+
+pub fn independent(a: &Action) -> bool {
+    matches!(a, Action::Launch {..} | Action::Browse {..} | Action::Browser {..})
+}
+
+fn launches(s: &str, p: &str) -> Result<Option<Vec<Action>>> {
+    let launching = |v: &str| ["open ", "launch ", "start "].iter().any(|a| v.starts_with(a));
+    if !launching(s) || !s.contains(" then ") && !s.contains(" and ") { return Ok(None); }
+    // "Open Brave and open Instagram" is a single browser command.
+    if BROWSERS.iter().any(|(alias, _)| s.split_once(' ').is_some_and(|(_, rest)|
+        rest.starts_with(&format!("{alias} and ")) || rest.starts_with(&format!("{alias} then ")))) {
+        return Ok(None);
+    }
+    let mut steps = Vec::new();
+    let mut from = 0;
+    for (at, separator) in s.match_indices(' ') .filter_map(|(i,_)| {
+        [" and then ", " and ", " then "].into_iter()
+            .find(|v| s[i..].starts_with(v)).map(|v| (i,v))
+    }).chain(std::iter::once((s.len(), ""))) {
+        if at < from { continue; }
+        let part = p[from..at].trim_matches([' ', ',']);
+        let lower = part.to_ascii_lowercase();
+        if !launching(&lower) { return Ok(None); }
+        let Some(action) = web(&lower, part)? else { return Ok(None) };
+        if !independent(&action) { return Ok(None); }
+        steps.push(action);
+        if steps.len() > 4 { return Err("Use up to four steps per request.".into()); }
+        from = at + separator.len();
+    }
+    Ok((steps.len() > 1).then_some(steps))
 }
 
 fn web(s: &str, p: &str) -> Result<Option<Action>> {
@@ -442,14 +530,53 @@ fn web(s: &str, p: &str) -> Result<Option<Action>> {
             }
         }
     }
-    for lead in ["search for ", "google ", "look up ", "search the web for ", "search google for "] {
-        if lower.starts_with(lead) {
-            return search(browser, &words[lead.len()..]).map(Some);
+    for lead in ["search the web for ", "search the internet for ", "search for ",
+                 "look up ", "google ", "search ", "find online "] {
+        if !lower.starts_with(lead) { continue; }
+        let mut query = words[lead.len()..].trim();
+        for tail in [" in the search bar", " in search bar", " in the search box",
+                     " in the address bar", " on the web", " on the internet"] {
+            if let Some(rest) = query.to_ascii_lowercase().strip_suffix(tail) {
+                query = query[..rest.len()].trim_end();
+                break;
+            }
+        }
+        let mut base = GOOGLE;
+        let q = query.to_ascii_lowercase();
+        for &(alias, engine) in ENGINES {
+            if let Some(rest) = q.strip_prefix(&format!("{alias} for ")) {
+                base = engine;
+                query = &query[q.len()-rest.len()..];
+                break;
+            }
+            if let Some(rest) = q.strip_suffix(&format!(" on {alias}"))
+                .or_else(|| q.strip_suffix(&format!(" in {alias}"))) {
+                base = engine;
+                query = &query[..rest.len()];
+                break;
+            }
+        }
+        if matches!(query.to_ascii_lowercase().as_str(), "for" | "the web" | "the search bar") {
+            return Err("What should I search for?".into());
+        }
+        return search(browser, base, query).map(Some);
+    }
+    if matches!(lower.as_str(), "search" | "look up" | "search for" | "search youtube for") {
+        return Err("What should I search for?".into());
+    }
+    if browser == "Browser" {
+        for lead in ["show me ", "show ", "open up ", "go to ", "open ", "launch ", "start ", "bring up ", "take me to "] {
+            if let Some(raw) = lower.strip_prefix(lead) {
+                let name = raw.trim_start_matches("the ").trim_start_matches("my ");
+                if let Some(app) = crate::places::lookup(name) {
+                    return Ok(Some(Action::Launch {app: app.into()}));
+                }
+            }
         }
     }
     for lead in ["open ", "launch ", "start ", "go to ", "visit ", "take me to ", "bring up "] {
         if let Some(name) = lower.strip_prefix(lead) {
-            if lead == "go to " && single(&lower).is_some() {return Ok(None);}
+            if matches!(single(&lower), Some(Action::Window {..} | Action::SearchField {..})) {return Ok(None);}
             if browser == "Browser" {
                 let app = match name.trim_start_matches("the ") {
                     "paint" | "microsoft paint" => Some("Paint"),
@@ -484,12 +611,17 @@ fn web(s: &str, p: &str) -> Result<Option<Action>> {
     Ok(None)
 }
 
-fn search(app: &str, q: &str) -> Result<Action> {
+fn search(app: &str, base: &str, q: &str) -> Result<Action> {
     let q = q.trim();
     if q.is_empty() || q.len() > 500 {
         return Err("Give a short search phrase.".into());
     }
-    let mut url = String::from("https://www.google.com/search?q=");
+    let q = match q.to_ascii_lowercase().as_str() {
+        "you tube" | "youtube" => "youtube", "git hub" | "github" => "github",
+        "insta gram" | "instagram" => "instagram",
+        _ => q,
+    };
+    let mut url = String::from(base);
     for b in q.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             url.push(b as char)
@@ -508,7 +640,7 @@ pub fn validate_sequence(steps: &[Action]) -> Result<()> {
     }
     for (i, a) in steps.iter().enumerate() {
         a.validate()?;
-        if steps.len() == 1 || steps.iter().all(|s| matches!(s, Action::Click { .. })) {
+        if steps.len() == 1 || steps.iter().all(independent) || steps.iter().all(|s| matches!(s, Action::Click { .. })) {
             continue;
         }
         use WindowOp::*;
@@ -527,6 +659,9 @@ pub fn validate_sequence(steps: &[Action]) -> Result<()> {
 }
 pub fn description(a: &Action) -> String {
     match a {
+        Action::Launch { app } => format!("Open {app}"),
+        Action::Browse { url } => format!("Open {url}"),
+        Action::Browser { app, url } => format!("Open {url} in {app}"),
         Action::Window { op } => format!("{op:?}"),
         Action::Click { label } => format!("Click {label}"),
         Action::Focus { label } => format!("Highlight {label}"),
@@ -676,6 +811,62 @@ mod tests {
     }
 
     #[test]
+    fn windows_places_are_fixed_direct_routes() {
+        let mut count = 0;
+        for &(app, uri, aliases) in crate::places::PLACES {
+            for name in std::iter::once(app).chain(aliases.iter().copied()) {
+                for lead in ["Open ", "Please open the ", "Show me ", "Go to "] {
+                    let phrase = format!("{lead}{name}");
+                    let action = routed(&phrase);
+                    assert_eq!(action, [Action::Launch {app: app.into()}], "{phrase}");
+                    assert_eq!(crate::places::address(app), Some(uri));
+                    assert!(action[0].validate().is_ok() && routine(&action[0]));
+                    assert!(!Request::new(&phrase).needs_second_pass(false));
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 250);
+        assert_eq!(crate::places::address("Recycle Bin"), Some("shell:RecycleBinFolder"));
+        assert!(Request::new("empty the recycle bin").direct().is_err());
+        assert!(Action::Launch {app:"shell:Downloads".into()}.validate().is_err());
+        assert_eq!(routed("ری سائیکل بن کھولو"), routed("open recycle bin"));
+        assert_eq!(routed("YouTube kholo"), routed("open YouTube"));
+        assert_eq!(routed("type YouTube kholo"), [Action::Type {text:"YouTube kholo".into()}]);
+    }
+    #[test]
+    fn search_and_browser_targets() {
+        for (phrase, app, base, q) in [
+            ("search you tube in the search bar", "Browser", GOOGLE, "youtube"),
+            ("Search YouTube for Computer Architecture in Brave", "Brave", YOUTUBE, "Computer%20Architecture"),
+            ("search for A&B on YouTube in Chrome", "Chrome", YOUTUBE, "A%26B"),
+            ("open Brave and search git hub for Defri", "Brave", GITHUB, "Defri"),
+            ("search for 2 + 2 in the search box", "Browser", GOOGLE, "2%20%2B%202"),
+            ("search for windows and doors", "Browser", GOOGLE, "windows%20and%20doors"),
+        ] {
+            let action = routed(phrase);
+            assert_eq!(action, [Action::Browser {app:app.into(), url:format!("{base}{q}")}], "{phrase}");
+            assert!(routine(&action[0]) && action[0].validate().is_ok());
+            assert!(!Request::new(phrase).needs_second_pass(false));
+        }
+        assert!(Request::new("search for").direct().is_err());
+        assert!(reconcile("search you tube in the search bar", "Search YouTube in the search bar.").is_ok());
+        assert!(reconcile("search youtube for biology", "minimize the window").is_err());
+        assert_eq!(routed("click the search bar"), [Action::SearchField {submit:false}]);
+        assert_eq!(routed("press enter"), [Action::SearchField {submit:true}]);
+        assert!(!routine(&routed("press enter")[0]));
+        assert_eq!(routed("focus the address bar"), [window(AddressBar)]);
+    }
+    #[test]
+    fn separate_launches_are_reviewed_as_a_unit() {
+        let steps = routed("Open Downloads and then open Calculator and open Instagram in Brave");
+        assert_eq!(steps.len(), 3);
+        assert!(steps.iter().all(independent));
+        assert!(validate_sequence(&steps).is_ok());
+        assert!(Request::new("open downloads then open calculator then open documents then open this pc then open music").direct().is_err());
+        assert!(Request::new("open calculator and delete my files").direct().is_err());
+    }
+    #[test]
     fn screenshot_and_natural_phrasing() {
         for s in [
             "minimize the window",
@@ -800,7 +991,7 @@ mod tests {
         for phrase in ["open instagram in unknown", "open in star gram in brave", "open file:///abc", "launch brave and close the window", "open Example and delete", "minimize unknown"] {
             assert!(Request::new(phrase).direct().is_err(),"{phrase}");
         }
-        for phrase in ["open https://example.org/path", "close the window", "click submit", "type hello", "search for cat videos"] {
+        for phrase in ["open https://example.org/path", "close the window", "click submit", "type hello", "open https://example.org/search?q=cat"] {
             assert!(!routine(&routed(phrase)[0]),"{phrase}");
         }
     }

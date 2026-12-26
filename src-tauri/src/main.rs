@@ -8,6 +8,7 @@ mod desktop;
 mod model;
 #[cfg(windows)]
 mod packs;
+mod places;
 mod route;
 #[cfg(windows)]
 mod stream;

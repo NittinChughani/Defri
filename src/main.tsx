@@ -44,7 +44,60 @@ type Hardware = {
   available: number;
   threads: number;
   keys: boolean[];
+  timings?: { stage: string; ms: number; ok: boolean }[];
 };
+// A WebView IPC promise can outlive a cancelled turn. The caller also checks
+// its generation after every await, before updating a caption or dispatching.
+async function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer = 0;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(
+          () =>
+            reject(Error("Speech took too long. Retry or edit your request.")),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function timings(rows: Hardware["timings"] = []) {
+  const names: Record<string, string> = {
+    startup: "Speech startup",
+    speech: "Final words",
+    verification: "Second pass",
+    plan: "Planning",
+    execute: "Action",
+  };
+  return Object.entries(names).map(([key, label]) => {
+    const samples = rows.filter((r) => r.stage === key);
+    if (!samples.length) return null;
+    const times = samples
+      .filter((r) => r.ok)
+      .map((r) => r.ms)
+      .sort((a, b) => a - b);
+    const percentile = (p: number) => times[Math.ceil(p * times.length) - 1];
+    return (
+      <p className="caption" key={key}>
+        {label} ·{" "}
+        {times.length
+          ? "median " +
+            percentile(0.5) +
+            " ms · p95 " +
+            percentile(0.95) +
+            " ms"
+          : "No successes"}{" "}
+        · {times.length}/{samples.length} OK
+      </p>
+    );
+  });
+}
+
 const titles = {
   window: "Window control",
   switch: "Switch to app",
@@ -52,7 +105,8 @@ const titles = {
   installed: "Open installed app",
   browse: "Open website",
   browser: "Open in browser",
-  type: "Type in blank Notepad",
+  type: "Type in a blank document or search field",
+  searchfield: "Browser search field",
   note: "Create a new note",
   inspect: "Inspect controls",
   focus: "Highlight control",
@@ -287,6 +341,10 @@ function App() {
     invalidate();
     stopLoop();
     off();
+    if (native)
+      void invoke<Hardware>("hardware")
+        .then(hardware)
+        .catch(() => {});
     tabTo("Voice");
     view("settings");
   }
@@ -551,6 +609,10 @@ function App() {
     }
     if (prefs.language !== "en" && packs[0] === false) {
       settings();
+      if (native)
+        void invoke<Hardware>("hardware")
+          .then(hardware)
+          .catch(() => {});
       tabTo("Voice");
       warn(
         "Choose English for live commands or add multilingual speech in Downloads.",
@@ -565,6 +627,7 @@ function App() {
     write("");
     say("Listening");
     let pending = Promise.resolve();
+    let queued = 0;
     const streaming = prefs.language === "en";
     let streamFailed = false;
     try {
@@ -577,6 +640,12 @@ function App() {
         cancel();
         return;
       }
+      if (packs[0]) {
+        void invoke("prepare_speech", {
+          id: token,
+          language: prefs.language,
+        }).catch(() => {});
+      }
       let partial = "";
       rec.current = record({
         hold,
@@ -587,15 +656,32 @@ function App() {
         meter: (v) => root.current?.style.setProperty("--level", String(v)),
         chunk: streaming
           ? (audio) => {
+              if (streamFailed || now !== seq.current) return;
+              // Cap the stream backlog at ~1.5 seconds. The full PCM buffer
+              // remains intact for exactly one local recovery attempt.
+              if (queued >= 12) {
+                streamFailed = true;
+                if (!packs[0]) error("Speech fell behind. Please try again.");
+                return;
+              }
+              queued++;
               pending = pending
                 .then(async () => {
                   if (now !== seq.current || streamFailed) return;
-                  const caption = await invoke<string>("stream_audio", {
-                    id: token,
-                    audio,
-                    end: false,
-                  });
-                  if (now === seq.current && caption) {
+                  const caption = await within(
+                    invoke<string>("stream_audio", {
+                      id: token,
+                      audio,
+                      end: false,
+                    }),
+                    2400,
+                  );
+                  if (
+                    now === seq.current &&
+                    !streamFailed &&
+                    caption &&
+                    caption !== partial
+                  ) {
                     partial = caption;
                     write(caption);
                   }
@@ -604,6 +690,9 @@ function App() {
                   if (now !== seq.current) return;
                   if (packs[0]) streamFailed = true;
                   else error(e);
+                })
+                .finally(() => {
+                  queued--;
                 });
             }
           : undefined,
@@ -611,27 +700,39 @@ function App() {
           if (now !== seq.current) return;
           rec.current = null;
           keys.current = false;
-          if (!streaming) {
-            say("Recognizing speech");
-            view("waiting");
-          }
+          say(streaming ? "Finishing speech" : "Recognizing speech");
+          view("waiting");
           try {
-            await pending;
+            if (streaming && !streamFailed) {
+              try {
+                await within(pending, 1800);
+              } catch (e) {
+                if (!packs[0]) throw e;
+                streamFailed = true;
+              }
+            }
             if (now !== seq.current) return;
             let phrase = "";
             let retry = false;
             if (streaming && !streamFailed) {
               try {
-                const final = await invoke<{ text: string; retry: boolean }>(
-                  "stream_audio",
-                  {
+                const final = await within(
+                  invoke<{ text: string; retry: boolean }>("stream_audio", {
                     id: token,
                     audio: "",
                     end: true,
-                  },
+                  }),
+                  2400,
                 );
+                if (now !== seq.current) return;
                 phrase = final.text;
-                retry = final.retry && !!packs[0];
+                if (final.retry && !packs[0]) {
+                  write(phrase);
+                  throw Error(
+                    "Check the words or add multilingual speech in Settings → Downloads.",
+                  );
+                }
+                retry = final.retry;
                 if (retry) write(phrase);
               } catch (e) {
                 // A silent turn is not a signal to guess with another model.
@@ -641,14 +742,27 @@ function App() {
             }
             if (!streaming || streamFailed || retry) {
               if (now !== seq.current) return;
-              say("Recognizing speech");
-              view("waiting");
-              phrase = await invoke<string>("transcribe", {
-                id: token,
-                audio: audio(),
-                first: retry ? phrase : null,
-                language: prefs.language,
-              });
+              say(
+                retry
+                  ? "Checking the words"
+                  : streamFailed
+                    ? "Recovering speech"
+                    : "Recognizing speech",
+              );
+              const pcm = audio();
+              const seconds = Math.min(
+                15,
+                Math.ceil((pcm.length * 0.75) / 32000),
+              );
+              phrase = await within(
+                invoke<string>("transcribe", {
+                  id: token,
+                  audio: pcm,
+                  first: retry ? phrase : null,
+                  language: prefs.language,
+                }),
+                8000 + seconds * 1000,
+              );
             }
             if (now !== seq.current) return;
             if (
@@ -952,7 +1066,7 @@ function App() {
               )}
               {row(
                 "Instant actions",
-                "Open apps and familiar sites, move windows and scroll.",
+                "Open apps, folders, sites and searches. Move windows and scroll.",
                 sw("instant", "Instant actions"),
               )}
             </section>
@@ -979,8 +1093,9 @@ function App() {
               </section>
             </details>
             <p className="caption">
-              Defri asks before closing windows, clicking, writing or running a
-              suggested plan. Press Esc to stop.
+              Searches go to the chosen website. Defri asks before closing
+              windows, clicking, writing or running a suggested plan. Press Esc
+              to stop.
             </p>
           </>
         ) : tab === "Downloads" ? (
@@ -1086,6 +1201,17 @@ function App() {
                 <StopCircle />,
               )}
             </section>
+            <details>
+              <summary>Local performance</summary>
+              <p className="caption">
+                Last 64 measurements in memory. No audio or command text.
+              </p>
+              {hw?.timings?.length ? (
+                timings(hw.timings)
+              ) : (
+                <p className="caption">No measurements yet.</p>
+              )}
+            </details>
           </>
         )}
       </div>
@@ -1447,7 +1573,7 @@ function App() {
             <b className="actionTitle">
               <ShieldCheck />
               {plan.op
-                ? (
+                ? ((
                     {
                       shrink: "Resize window",
                       zoomin: "Zoom in",
@@ -1471,8 +1597,10 @@ function App() {
                       nexttab: "Next tab",
                       previoustab: "Previous tab",
                       newtab: "New tab",
+                      addressbar: "Focus address bar",
+                      find: "Find on page",
                     } as Record<string, string>
-                  )[plan.op]
+                  )[plan.op] ?? plan.op)
                 : titles[plan.kind]}
             </b>
             <div className="detail" dir="auto">
@@ -1562,6 +1690,11 @@ function App() {
               >
                 Settings
               </button>
+              {prefs.mic && (
+                <button onClick={() => void listenNow()}>
+                  <Mic /> Retry
+                </button>
+              )}
               <button className="primary" onClick={() => input(draft)}>
                 Edit request
               </button>

@@ -17,6 +17,11 @@ Enable **Window access**, switch to the app you want to control and press **Ctrl
 
 | Say | Behavior |
 | --- | --- |
+| “Open Recycle Bin”, “Show me Downloads”, “Open Bluetooth settings” | Open a Windows destination directly. No foreground app is required. Defri cannot empty the bin. |
+| “Search YouTube in the search bar” | Search Google for YouTube in the default browser. |
+| “Search YouTube for computer architecture in Brave” | Open YouTube results directly in Brave. Google and GitHub searches also work. |
+| “Click the search bar”, “Type Defri”, “Press Enter” | Focus a uniquely labelled search field in a supported browser. Review text entry into a blank field and submission separately. Use “focus the address bar” for the browser toolbar. |
+| “Open Downloads and then open Calculator” | Review up to four independent known destinations together. |
 | “Open Instagram in Brave” | Start Brave with the Instagram homepage, even if no window is active. |
 | “Minimize Brave” | Target the frontmost matching Brave window. |
 | “Minimize the window”, “Maximize this window” | Change and verify the window state. |
@@ -28,7 +33,7 @@ Enable **Window access**, switch to the app you want to control and press **Ctrl
 | “Go back”, “Go forward”, “Close the window” | Review the destination before continuing. |
 | “Make this window smaller”, “Put it on the left and scroll down” | Resize or run a short sequence in one window. |
 | “A little more” | Repeat a scroll in the same window within 20 seconds. |
-| “Open Chrome and search for weather in Islamabad” | Review the browser and encoded Google search URL. Opening it uses the network. |
+| “Open Chrome and search for weather in Islamabad” | Send a search to Google in Chrome. Searches use the network. |
 | “Zoom in”, “Scroll to the bottom”, “Reopen the last tab” | Use browser shortcuts. Reopening a tab requires review. |
 
 An explicitly attached window takes priority. Defri skips its own window, checks the app and title and stops if the target changes. By default the pointer glides to verified standard title buttons, scroll targets and named controls. Custom title bars use native window commands directly. Change pointer speed in **Settings → Display**. Move the mouse or press a key during pointer travel or foreground action planning to take over.
@@ -44,11 +49,15 @@ Say “scroll down in the background” or “in the background click Back” fo
 | Settings | Change preferences, disable the microphone or quit. |
 | Esc during a task or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
 
-Direct launches, familiar homepages, inspection, highlighting and reversible window controls run immediately when permitted. Other addresses, web searches, clicks, typing, file creation and proposed model actions require review. Unsupported launch requests stop before the window planner. Defri looks in standard installation folders for browsers, VS Code, Word, Excel, PowerPoint and Spotify. For other programs, Defri looks for one exact Start menu shortcut name pointing to an executable inside a standard Programs directory. It ignores shortcuts with arguments and never sends speech to a shell. Custom locations and some Store versions may be unavailable. A successful launch indicates dispatch, not that a website loaded. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
+Direct launches, familiar homepages, Google, GitHub and YouTube searches, search field focus, inspection, highlighting and reversible window controls run immediately when permitted. Other addresses, multi-app launches, clicks, typing, file creation and proposed model actions require review. Unsupported launch requests stop before the window planner. Defri looks in standard installation folders for browsers, VS Code, Word, Excel, PowerPoint and Spotify. For other programs, Defri looks for one exact Start menu shortcut name pointing to an executable inside a standard Programs directory. It ignores shortcuts with arguments and never sends speech to a shell. Custom locations and some Store versions may be unavailable. A successful launch indicates dispatch, not that a website loaded. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
 
 For “click View then click Zoom”, approve the first click. Defri reads the controls again and looks for a unique, enabled Zoom control before offering the next review. Each click has its own approval. A new window, changed title, ambiguous match or missing control stops the sequence. Defri cannot roll back earlier steps. Browser keystrokes, scrolling and control invocation confirm dispatch, not the resulting page content.
 
 ## Speech and downloads
+
+**Settings → Display → Local performance** summarizes the last 64 stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification measures the wait for the second reading and comparison. On systems with at least 1.5 GiB available, Defri starts loading the fallback recognizer while you speak. One unused process stays ready for up to 40 seconds after the latest voice request. Each recording gets its own process and is never reused. Reopen Settings to refresh.
+
+The English worker has an eight-second startup limit and two-second block deadline. If audio falls behind, Defri stops queueing blocks and uses the recorded turn once. The second pass has a duration-dependent 7–22 second processing limit. Retry starts a new turn. A late result cannot approve an old task. Common mixed-language instructions include “YouTube kholo” and “ری سائیکل بن کھولو” with automatic or Urdu recognition.
 
 English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 384 ms (longer after incomplete phrases) or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Uncertain words and unmatched instructions can trigger a second local recognition pass. Conflicting recognized commands stop before execution. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Actions recovered from worker failure require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
 

@@ -19,6 +19,7 @@ pub enum Action {
     Browser { app: String, url: String },
     Note { name: String, text: String },
     Inspect {},
+    SearchField { submit: bool },
     Click { label: String },
     Focus { label: String },
     Type { text: String },
@@ -49,6 +50,8 @@ pub enum WindowOp {
     Reload,
     Reopen,
     Shrink,
+    AddressBar,
+    Find,
 }
 impl WindowOp {
     pub fn instant(self) -> bool {
@@ -74,6 +77,8 @@ impl WindowOp {
                 | Self::Bottom
                 | Self::Reload
                 | Self::Reopen
+                | Self::AddressBar
+                | Self::Find
         )
     }
 }
@@ -99,6 +104,7 @@ impl Permissions {
             Action::Note { .. } => self.note,
             Action::Inspect {} | Action::Focus { .. } => self.inspect,
             Action::Click { .. } => self.inspect && self.click,
+            Action::SearchField { submit } => self.window && self.inspect && self.click && (!*submit || self.browse),
             Action::Type { .. } => self.inspect && self.r#type,
         };
         allowed
@@ -124,7 +130,7 @@ impl Action {
             Self::Launch { app } => matches!(app.as_str(),
                 "Notepad" | "Calculator" | "Settings" | "Paint" | "File Explorer" |
                 "Chrome" | "Brave" | "Edge" | "Firefox" | "VS Code" | "Word" |
-                "Excel" | "PowerPoint" | "Spotify" | "Task Manager" | "Snipping Tool"),
+                "Excel" | "PowerPoint" | "Spotify" | "Task Manager" | "Snipping Tool") || crate::places::address(app).is_some(),
             Self::Installed { app } => program_name(app),
             Self::Browse { url } => safe_site(url),
             Self::Browser { app, url } => {
@@ -132,7 +138,7 @@ impl Action {
                     && safe_site(url)
             }
             Self::Note { name, text } => safe_name(name) && plain(text, 16000),
-            Self::Inspect {} | Self::Window { .. } => true,
+            Self::Inspect {} | Self::SearchField {..} | Self::Window { .. } => true,
             Self::Click { label } | Self::Focus { label } => {
                 plain(label, 180) && !label.chars().any(char::is_control)
             }

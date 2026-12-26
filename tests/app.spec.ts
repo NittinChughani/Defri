@@ -28,6 +28,14 @@ async function desktop(page: Page) {
             return [{ app: "Notepad", title: "Document", id: 2, pid: 3 }];
           if (cmd === "begin") return 1;
           if (cmd === "pack_status") return [true, true, true];
+          if (cmd === "stream_audio" && data.id && (window as any).stallStream)
+            return new Promise((resolve) =>
+              Object.assign(window, { lateStream: resolve }),
+            );
+          if (cmd === "transcribe" && (window as any).stallRecognition)
+            return new Promise((resolve) =>
+              Object.assign(window, { lateSpeech: resolve }),
+            );
           if (cmd === "stream_audio" && data.id && (window as any).brokenWorker)
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
@@ -447,5 +455,73 @@ test("full setup hides download management and respects manual review", async ({
   await typeRequest(page, "open instagram in brave");
   await expect(page.locator(".detail")).toContainText("Brave");
   await expect(button(page, "Approve once")).toBeVisible();
+  expect(await count(page, "approve")).toBe(0);
+});
+
+test("a stalled decoder releases the mic, retries once and ignores late captions", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    Object.assign(window, { stallStream: true, brokenWorker: true });
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(button(page, "Approve once")).toBeVisible({ timeout: 10000 });
+  await page.evaluate(() => (window as any).lateStream("open calculator"));
+  expect(await count(page, "transcribe")).toBe(1);
+  expect(await count(page, "plan")).toBe(1);
+  expect(await count(page, "approve")).toBe(0);
+  expect(
+    await page.evaluate(() =>
+      (window as any).streams.every((s: MediaStream) => !s.active),
+    ),
+  ).toBe(true);
+});
+test("expired recognition keeps the caption and a fresh turn can run exactly once", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    Object.assign(window, { unclear: true, stallRecognition: true });
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(page.getByRole("alert")).toContainText("too long", {
+    timeout: 22000,
+  });
+  await expect(page.getByText(/Heard.*star gram/)).toBeVisible();
+  expect(await count(page, "plan")).toBe(0);
+  await page.evaluate(() => {
+    Object.assign(window, { unclear: false, stallRecognition: false });
+  });
+  await button(page, "Retry").click();
+  await page.evaluate(() => (window as any).lateSpeech("minimize the window"));
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  expect(await count(page, "plan")).toBe(1);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).requests.find((r: any) => r.cmd === "plan").data.prompt,
+    ),
+  ).toBe("Open Calculator.");
+});
+test("stopping during final recognition invalidates the result", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    Object.assign(window, { unclear: true, stallRecognition: true });
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await page.waitForFunction(() => !!(window as any).lateSpeech);
+  await button(page, "Stop").click();
+  await page.evaluate(() => (window as any).lateSpeech("minimize the window"));
+  await expect(button(page, "Talk to Defri")).toBeVisible();
+  expect(await count(page, "plan")).toBe(0);
   expect(await count(page, "approve")).toBe(0);
 });
