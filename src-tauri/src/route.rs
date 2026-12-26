@@ -281,7 +281,10 @@ pub fn reconcile(first: &str, second: &str) -> Result<String> {
     if let Some(old) = original {
         let same_note = matches!((old.as_slice(), revised.as_deref()),
             ([Action::Note {text: x, ..}], Some([Action::Note {text: y, ..}])) if x == y);
-        if a.named_window() != b.named_window() || (!same_note && revised.as_ref() != Some(&old)) {
+        let same_search = matches!((old.as_slice(), revised.as_deref()),
+            ([Action::Browser {app: x, url: u}], Some([Action::Browser {app: y, url: v}]))
+                if x == y && is_search(u) && u.eq_ignore_ascii_case(v));
+        if a.named_window() != b.named_window() || (!same_search && !same_note && revised.as_ref() != Some(&old)) {
             return Err("I heard two different commands. Nothing was run.".into());
         }
     } else if a.launch_intent() && !matches!(revised.as_deref(),
@@ -614,7 +617,8 @@ fn search(app: &str, base: &str, q: &str) -> Result<Action> {
         return Err("Give a short search phrase.".into());
     }
     let q = match q.to_ascii_lowercase().as_str() {
-        "you tube" => "youtube", "git hub" => "github", "insta gram" => "instagram",
+        "you tube" | "youtube" => "youtube", "git hub" | "github" => "github",
+        "insta gram" | "instagram" => "instagram",
         _ => q,
     };
     let mut url = String::from(base);

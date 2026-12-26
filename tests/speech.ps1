@@ -11,4 +11,10 @@ try {
     $voice.SetOutputToNull()
     $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "browser.wav"), $format)
     $voice.Speak("Open Instagram in Brave.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "recycle.wav"), $format)
+    $voice.Speak("Open Recycle Bin.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "search.wav"), $format)
+    $voice.Speak("Search YouTube in the search bar.")
 } finally { $voice.Dispose() }

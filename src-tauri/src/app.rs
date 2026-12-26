@@ -208,6 +208,15 @@ async fn install_pack(app: AppHandle, index: usize) -> Result<()> {
     .map_err(err)?
 }
 #[tauri::command]
+async fn prepare_speech(app: AppHandle, id: u64, language: String) -> Result<()> {
+    app.state::<Session>().gate.check(id)?;
+    if !pack_status(app.clone())?[0] { return Ok(()); }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    if sys.available_memory() < 1536 * 1024 * 1024 { return Ok(()); }
+    model::prepare(root(&app)?, language).await
+}
+#[tauri::command]
 async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<String> {
     if !pack_status(app.clone())?[0] {
         return Err("Add multilingual speech in Settings → Downloads, or select English.".into());
@@ -753,6 +762,7 @@ pub fn run() {
             hardware,
             windows,
             speech,
+            prepare_speech,
             transcribe,
             sample,
             plan,

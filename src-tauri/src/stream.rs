@@ -412,6 +412,33 @@ mod tests {
             );
             assert!(!matches!(action,Some(Action::Launch{app}) if app=="Notepad"));
         }
+        let _replay = crate::model::REPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        // Replay both reported failures through the bundled decoder, including
+        // the real second reading when the first one is uncertain.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use crate::route::{Request as Command, reconcile};
+        for (i, (file, expected)) in [
+            ("recycle.wav", "open recycle bin"),
+            ("search.wav", "search you tube in the search bar"),
+        ].iter().enumerate() {
+            let audio = std::fs::read(Path::new(&wav).with_extension(file)).unwrap();
+            let start = audio.windows(4).position(|v| v == b"data").unwrap() + 8;
+            let pcm = &audio[start..];
+            let id = 10 + i as u64;
+            for chunk in pcm.chunks(4096) { decoder.push(id, chunk, false).unwrap(); }
+            let clock = Instant::now();
+            let first = decoder.push(id, &[], true).unwrap();
+            let retry = Command::new(&first).needs_second_pass(decoder.uncertain);
+            let text = if retry {
+                let second = runtime.block_on(crate::model::transcribe(root.clone(), STANDARD.encode(pcm), "en".into())).unwrap();
+                reconcile(&first, &second).unwrap_or_else(|e| panic!("{file}: {first} / {second}: {e}"))
+            } else { first.clone() };
+            let routes = Command::new(&text).direct();
+            assert_eq!(routes, Command::new(expected).direct(), "{file}: {first} / {text}");
+            timings.push_str(&format!("Synthetic {expected:?}, second pass {retry}, {:.1} ms final flush and route\n", clock.elapsed().as_secs_f64()*1000.));
+        }
         std::fs::write(Path::new(&wav).with_extension("timings.txt"), timings).unwrap();
     }
 }

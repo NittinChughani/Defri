@@ -55,7 +55,7 @@ For “click View then click Zoom”, approve the first click. Defri reads the c
 
 ## Speech and downloads
 
-**Settings → Display → Local performance** summarizes the last 64 stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification includes the secondary model startup. Reopen Settings to refresh.
+**Settings → Display → Local performance** summarizes the last 64 stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification measures the wait for the second reading and comparison. On systems with at least 1.5 GiB available, Defri starts loading the fallback recognizer while you speak. One unused process stays ready for up to 40 seconds after the latest voice request. Each recording gets its own process and is never reused. Reopen Settings to refresh.
 
 The English worker has an eight-second startup limit and two-second block deadline. If audio falls behind, Defri stops queueing blocks and uses the recorded turn once. The second pass has a duration-dependent 7–22 second processing limit. Retry starts a new turn. A late result cannot approve an old task. Common mixed-language instructions include “YouTube kholo” and “ری سائیکل بن کھولو” with automatic or Urdu recognition.
 

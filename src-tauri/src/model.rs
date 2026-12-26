@@ -86,14 +86,24 @@ fn wave(pcm: &[u8]) -> Result<Vec<u8>> {
     out.extend(pcm);
     Ok(out)
 }
-pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Result<String> {
-    if !matches!(language.as_str(), "en" | "ur" | "auto") || audio.len() > 1280000 {
-        return Err("Invalid speech options.".into());
-    }
-    let wav = wave(&STANDARD.decode(audio).map_err(err)?)?;
-    let budget = Duration::from_secs(7 + (wav.len() / 32000).min(15) as u64);
+// whisper-cli loads its model before reading the first WAV from stdin.
+// Hold at most one unused, audio-free process for a short burst of turns.
+// Once taken, its stdin and output belong exclusively to that turn.
+struct Standby {
+    child: Child,
+    job: Job,
+    root: PathBuf,
+    language: String,
+    since: std::time::Instant,
+}
+#[cfg(test)]
+pub static REPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STANDBY: tokio::sync::Mutex<Option<Standby>> = tokio::sync::Mutex::const_new(None);
+
+fn recognizer(root: &Path, language: &str) -> Result<Standby> {
+    if !matches!(language, "en" | "ur" | "auto") { return Err("Invalid language.".into()); }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)).to_string();
-    let mut child = command(&root.join("speech"), "whisper-cli.exe")
+    let child = command(&root.join("speech"), "whisper-cli.exe")
         .args([
             "-m",
             "multi.bin",
@@ -106,7 +116,7 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
             "-bo", "1",
             "-nf",
             "-l",
-            &language,
+            language,
             // A distinct output stem enables the stdout callback for pipe input.
             // No file output flag is used, so neither audio nor text is persisted.
             "-of",
@@ -118,7 +128,45 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| "Speech files unavailable. Repair the Defri installation.")?;
-    let _job = contain(&child)?;
+    let job = contain(&child)?;
+    Ok(Standby {child, job, root: root.to_path_buf(), language: language.into(), since: std::time::Instant::now()})
+}
+
+impl Standby {
+    fn usable(&mut self, root: &Path, language: &str) -> bool {
+        self.root == root && self.language == language && matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+pub async fn prepare(root: PathBuf, language: String) -> Result<()> {
+    let mut slot = STANDBY.lock().await;
+    if !slot.as_mut().is_some_and(|s| s.usable(&root, &language)) {
+        slot.take();
+        *slot = Some(recognizer(&root, &language)?);
+    }
+    let since = std::time::Instant::now();
+    slot.as_mut().unwrap().since = since;
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(40)).await;
+        let mut slot = STANDBY.lock().await;
+        if slot.as_ref().is_some_and(|s| s.since == since) { slot.take(); }
+    });
+    Ok(())
+}
+
+pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Result<String> {
+    if !matches!(language.as_str(), "en" | "ur" | "auto") || audio.len() > 1280000 {
+        return Err("Invalid speech options.".into());
+    }
+    let wav = wave(&STANDARD.decode(audio).map_err(err)?)?;
+    let budget = Duration::from_secs(7 + (wav.len() / 32000).min(15) as u64);
+    let standby = STANDBY.lock().await.take();
+    let Standby {mut child, job: _job, ..} = match standby {
+        Some(mut process) if process.root == root && process.language == language => {
+            if process.usable(&root, &language) { process } else { recognizer(&root, &language)? }
+        }
+        _ => recognizer(&root, &language)?,
+    };
     let output = timeout(budget, async move {
         let mut input = child.stdin.take().unwrap();
         input.write_all(&wav).await?;
@@ -378,6 +426,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn installed_engines() {
+        let _replay = REPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(wav) = std::env::var("DEFRI_TEST_WAV") else {
             return;
         };
@@ -388,6 +437,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        rt.block_on(prepare(root.clone(), "en".into())).unwrap();
+        let warm_pid = rt.block_on(async { STANDBY.lock().await.as_ref().unwrap().child.id() });
+        rt.block_on(prepare(root.clone(), "en".into())).unwrap();
+        assert_eq!(warm_pid, rt.block_on(async { STANDBY.lock().await.as_ref().unwrap().child.id() }));
         let spoken = rt
             .block_on(transcribe(
                 root.clone(),
@@ -399,6 +452,7 @@ mod tests {
             spoken.to_lowercase().contains("calculator"),
             "Speech check: {spoken}"
         );
+        assert!(rt.block_on(async { STANDBY.lock().await.is_none() }));
         let browser_wav = std::path::PathBuf::from(std::env::var_os("DEFRI_TEST_WAV").unwrap()).with_extension("browser.wav");
         let audio = std::fs::read(browser_wav).unwrap();
         let start = audio.windows(4).position(|v| v==b"data").unwrap()+8;

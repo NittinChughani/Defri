@@ -25,6 +25,11 @@ function Test-InstalledSpeech([string]$runtime) {
     $check = Start-Process -FilePath "$install/defri.exe" -ArgumentList @("--speech-check", "`"$runtime`"", "`"$env:DEFRI_TEST_WAV`"") -Wait -PassThru
     if ($check.ExitCode -ne 0) { throw "Installed speech check failed for $runtime" }
 }
+# Resolve the same virtual folder as Defri without opening or changing files.
+$shell = New-Object -ComObject Shell.Application
+$bin = $shell.Namespace("shell:RecycleBinFolder")
+if (!$bin -or $bin.Self.Path -ne $shell.Namespace(10).Self.Path) { throw "Recycle Bin shell resolution failed" }
+Write-Output "Verified Windows Recycle Bin shell destination."
 Test-InstalledSpeech "$install/runtime"
 $unicodeRoot = Join-Path $env:RUNNER_TEMP ("Speech-" + [char]0x00E9)
 New-Item -ItemType Directory -Force -Path $unicodeRoot | Out-Null

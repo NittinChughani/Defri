@@ -233,7 +233,7 @@ fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64)
         match action {
             Action::Type { text } if current.is_empty() && text.len() <= 500 && !text.chars().any(char::is_control) => {
                 verify(true)?;
-                value.SetValue(&HSTRING::from(text.as_str())).map_err(|e| e.to_string())?;
+                value.SetValue(&windows::core::BSTR::from(text.as_str())).map_err(|e| e.to_string())?;
                 if value.CurrentValue().is_ok_and(|v| v.to_string() == *text) {
                     Ok("Filled search field without submitting".into())
                 } else { Err("Text could not be verified. Check the field.".into()) }

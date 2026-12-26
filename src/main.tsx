@@ -640,6 +640,12 @@ function App() {
         cancel();
         return;
       }
+      if (packs[0]) {
+        void invoke("prepare_speech", {
+          id: token,
+          language: prefs.language,
+        }).catch(() => {});
+      }
       let partial = "";
       rec.current = record({
         hold,
