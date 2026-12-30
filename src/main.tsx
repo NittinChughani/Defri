@@ -46,6 +46,32 @@ type Hardware = {
   keys: boolean[];
   timings?: { stage: string; ms: number; ok: boolean }[];
 };
+// A partial is only a veto signal. It can never authorize an action.
+function spokenIntent(words: string) {
+  const text = words
+    .trim()
+    .toLowerCase()
+    .replace(/[.,!?]+$/g, "")
+    .replace(
+      /^(?:(?:hey defri|defri|can you|could you|please|just)[ ,]+)+/,
+      "",
+    );
+  if (/^(?:do not|don't|don’t|dont|never|stop|cancel|no|instead)\b/.test(text))
+    return "negative";
+  if (/^(?:open|launch|search|visit|start|go to)\b/.test(text)) return "launch";
+  if (/^(?:how|why|when|what|which|where|explain)\b/.test(text))
+    return "question";
+  return (
+    /^(minimi[sz]e|maximi[sz]e|restore|close|press|click|type|scroll|drag|hold|move|switch|snap)\b/
+      .exec(text)?.[1]
+      .replace("ise", "ize") ?? ""
+  );
+}
+function needsClarification(message: string) {
+  return /which (?:visible |one|control|command)|several controls|two different|readings disagree|different action|more than one search/i.test(
+    message,
+  );
+}
 // A WebView IPC promise can outlive a cancelled turn. The caller also checks
 // its generation after every await, before updating a caption or dispatching.
 async function within<T>(work: Promise<T>, ms: number): Promise<T> {
@@ -68,7 +94,23 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T> {
 
 function timings(rows: Hardware["timings"] = []) {
   const names: Record<string, string> = {
+    capture: "Microphone",
+    drain: "Queue drain",
+    queue: "Queue full",
+    caption: "Live caption",
+    finish: "Final response",
+    recovery: "Recovery request",
+    cancel: "Cancellation",
+    replay: "English replay",
+    spawn: "Speech process",
+    integrity: "Model verification",
+    write: "Audio transfer",
+    decode: "Recognition output",
+    deadline: "Interface timeout",
+    lost: "Microphone interrupted",
+    retry: "Uncertain speech",
     startup: "Speech startup",
+    restart: "Worker restart",
     speech: "Final words",
     verification: "Second pass",
     plan: "Planning",
@@ -99,6 +141,7 @@ function timings(rows: Hardware["timings"] = []) {
 }
 
 const titles = {
+  input: "Desktop input",
   window: "Window control",
   switch: "Switch to app",
   launch: "Launch app",
@@ -113,7 +156,17 @@ const titles = {
   click: "Click control",
   answer: "Guidance",
 };
+type Outcome = {
+  outcome: "uncertain";
+  detail: string;
+  task: number;
+  step: number;
+};
+type Checkpoint = { task: number; step: number; stage: string; status: string };
 type Plan = {
+  preview?: boolean;
+  progress?: string;
+  effect?: string;
   step?: number;
   kind: keyof typeof titles;
   op?: string;
@@ -146,6 +199,10 @@ const defaults = {
   voice: true,
   speed: 100,
   instant: true,
+  preview: false,
+  batch: 256,
+  processed: true,
+  device: "",
   language: "en",
   rate: 0,
   light: false,
@@ -174,6 +231,9 @@ const commands = [
   ["See available controls", "Inspect window"],
   ["Highlight a button", "Highlight Back"],
   ["Use a control", "Click Back"],
+  ["Open and write", "Open Notepad and type Hello from Defri"],
+  ["Move pointer", "Move the pointer to Back"],
+  ["Use a keyboard shortcut", "Press Shift Tab"],
   ["Dictate in blank Notepad", "Type Hello from Defri"],
 ];
 const icon = <img className="logo" src="/touch.png" alt="" draggable={false} />;
@@ -257,6 +317,79 @@ function App() {
       setDownload(-1);
     }
   }
+  const samples = useRef<NonNullable<Hardware["timings"]>>([]);
+  const stopped = useRef(Promise.resolve());
+  function sampleStage(stage: string, start: number, ok = true) {
+    samples.current = [
+      ...samples.current,
+      { stage, ms: Math.round(performance.now() - start), ok },
+    ].slice(-32);
+  }
+  function halt() {
+    if (!native) return;
+    const start = performance.now();
+    stopped.current = invoke("stop")
+      .then(() => sampleStage("cancel", start))
+      .catch(() => sampleStage("cancel", start, false));
+  }
+  async function beginTurn(generation: number) {
+    await within(stopped.current, 2400);
+    if (generation !== seq.current) throw Error("Stopped");
+    return within(
+      invoke<number>("begin", { window: prefs.window && !prefs.guide }),
+      3000,
+    );
+  }
+  const unverified = useRef(false);
+  const checkpoint = useRef<Checkpoint | null>(null);
+  const [jobs, setJobs] = useState<{ prompt: string; note: string }[]>([]);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const permissions = {
+    ...prefs.allow,
+    inspect: prefs.window,
+    window: prefs.window,
+  };
+  function keepTask(prompt: string, note: string) {
+    if (prompt.trim())
+      setJobs((list) => [...list, { prompt, note }].slice(-12));
+  }
+  function pauseTask() {
+    const step = checkpoint.current;
+    keepTask(
+      draft,
+      step
+        ? "Paused at step " +
+            (step.step + 1) +
+            " · " +
+            step.stage +
+            ". Check prior changes."
+        : "Paused · Check prior changes.",
+    );
+    cancel();
+  }
+  function uncertain(result: Outcome, instant = false) {
+    stopLoop();
+    off();
+    write("");
+    const item = {
+      title: "Check the result",
+      detail: result.detail,
+      time: Date.now(),
+    };
+    history((list) => [item, ...list].slice(0, 25));
+    if (instant) {
+      unverified.current = true;
+      const now = seq.current;
+      say(result.detail);
+      view("receipt");
+      window.setTimeout(() => {
+        if (seq.current === now) view("idle");
+      }, 2900);
+      return;
+    }
+    display(item);
+    view("result");
+  }
   const [granting, ask] = useState(false),
     [warning, warn] = useState("");
   const [draft, write] = useState(""),
@@ -299,7 +432,7 @@ function App() {
     up = useRef(() => {}),
     panic = useRef(() => {});
   useEffect(() => {
-    if (native && screen === "idle") void invoke("stop").catch(() => {});
+    if (native && screen === "idle") halt();
   }, [screen]);
   function stopLoop() {
     repeat(false);
@@ -314,6 +447,9 @@ function App() {
   }
   function invalidate() {
     seq.current++;
+    unverified.current = false;
+    checkpoint.current = null;
+    id.current = 0;
     rec.current?.cancel();
     rec.current = null;
     keys.current = false;
@@ -321,7 +457,7 @@ function App() {
     propose(undefined);
     say("");
     warn("");
-    if (native) void invoke("stop").catch(() => {});
+    halt();
   }
   function cancel() {
     invalidate();
@@ -333,7 +469,16 @@ function App() {
   function error(message: unknown) {
     invalidate();
     stopLoop();
-    off();
+    // Keep the explicitly attached labels for a correction, without a
+    // running watcher, snapshot or renewed lifetime.
+    if (
+      needsClarification(String(message)) &&
+      selected.current &&
+      selected.current.expires > Date.now()
+    ) {
+      observe(false);
+      snapshot(false);
+    } else off();
     say(String(message));
     view("error");
   }
@@ -370,7 +515,7 @@ function App() {
     const now = seq.current;
     try {
       if (!native) throw Error();
-      const s = await microphone();
+      const s = await microphone(prefs.device, prefs.processed);
       release(s);
       if (now === seq.current) patch({ mic: true });
     } catch {
@@ -400,6 +545,12 @@ function App() {
       .then((p) => setPacks(p ?? []))
       .catch(() => {});
     const hooks = [
+      listen<Checkpoint>("task", ({ payload: t }) => {
+        if (t.task !== id.current) return;
+        checkpoint.current = t;
+        if (t.stage === "checking") say("Checking the result");
+        else if (t.stage === "acting") say("Working on step " + (t.step + 1));
+      }),
       listen<number>("download", (e) => setProgress(e.payload)),
       listen("summon", () => summon.current()),
       listen("release", () => up.current()),
@@ -424,6 +575,30 @@ function App() {
   }, [prefs.mic, prefs.language]);
   useEffect(() => {
     if (screen === "type") text.current?.focus();
+    if (screen === "settings" && navigator.mediaDevices?.enumerateDevices) {
+      let live = true;
+      const refresh = () =>
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (live)
+              setDevices(
+                devices.filter(
+                  (d) =>
+                    d.kind === "audioinput" &&
+                    d.deviceId &&
+                    d.deviceId !== "default",
+                ),
+              );
+          })
+          .catch(() => {});
+      refresh();
+      navigator.mediaDevices.addEventListener("devicechange", refresh);
+      return () => {
+        live = false;
+        navigator.mediaDevices.removeEventListener("devicechange", refresh);
+      };
+    }
   }, [screen]);
   useEffect(() => {
     if (!watch || !target || !native) return;
@@ -515,12 +690,7 @@ function App() {
     say(prefs.guide ? "Looking for an answer" : "Working on it");
     view("waiting");
     try {
-      const token =
-        expected === undefined
-          ? await invoke<number>("begin", {
-              window: prefs.window && !prefs.guide,
-            })
-          : id.current;
+      const token = expected === undefined ? await beginTurn(now) : id.current;
       if (now !== seq.current) return;
       id.current = token;
       // A hands-free callback can outlive the original attachment.
@@ -530,7 +700,8 @@ function App() {
       }
       const action = await invoke<Plan>("plan", {
         id: token,
-        prompt: value.trim(),
+        prompt: value,
+        preview: prefs.preview,
         guide: prefs.guide,
         allow: { ...prefs.allow, inspect: prefs.window, window: prefs.window },
         target: selected.current?.window ?? null,
@@ -542,21 +713,33 @@ function App() {
         void done("Guidance", action.text!, now, true);
         return;
       }
+      if (prefs.preview || action.preview) {
+        stopLoop();
+        propose({ ...action, preview: true });
+        view("review");
+        return;
+      }
       if (action.instant && !recovered && prefs.instant) {
-        const detail = await invoke<string>("approve", {
+        const detail = await invoke<string | Outcome>("approve", {
+          allow: permissions,
+          batch: prefs.batch,
           id: token,
           speed: prefs.motion ? prefs.speed : 0,
         });
         if (now !== seq.current) return;
+        if (typeof detail !== "string") {
+          uncertain(detail, true);
+          return;
+        }
         if (action.kind === "inspect" || action.kind === "focus") {
           void done(titles[action.kind], detail, now);
           return;
         }
         history((h) =>
-          [{ title: detail, detail: value, time: Date.now() }, ...h].slice(
-            0,
-            25,
-          ),
+          [
+            { title: detail, detail: titles[action.kind], time: Date.now() },
+            ...h,
+          ].slice(0, 25),
         );
         if (!watch || action.op === "minimize") off();
         say(detail);
@@ -585,13 +768,19 @@ function App() {
     view("waiting");
     say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string | Plan>("approve", {
+      const detail = await invoke<string | Plan | Outcome>("approve", {
+        allow: permissions,
+        batch: prefs.batch,
         id: id.current,
         step: plan.step ?? 0,
         speed: prefs.motion ? prefs.speed : 0,
       });
       if (now !== seq.current) return;
       if (typeof detail !== "string") {
+        if ("outcome" in detail) {
+          uncertain(detail);
+          return;
+        }
         propose(detail);
         view("review");
         return;
@@ -631,9 +820,7 @@ function App() {
     const streaming = prefs.language === "en";
     let streamFailed = false;
     try {
-      const token = await invoke<number>("begin", {
-        window: prefs.window && !prefs.guide,
-      });
+      const token = await beginTurn(now);
       if (now !== seq.current) return;
       id.current = token;
       if (hold && !keys.current) {
@@ -647,8 +834,12 @@ function App() {
         }).catch(() => {});
       }
       let partial = "";
+      const hints = new Set<string>();
+      const captureStart = performance.now();
       rec.current = record({
         hold,
+        device: prefs.device,
+        processed: prefs.processed,
         unfinished: () =>
           /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch)$/i.test(
             partial,
@@ -660,14 +851,17 @@ function App() {
               // Cap the stream backlog at ~1.5 seconds. The full PCM buffer
               // remains intact for exactly one local recovery attempt.
               if (queued >= 12) {
+                sampleStage("queue", captureStart, false);
                 streamFailed = true;
-                if (!packs[0]) error("Speech fell behind. Please try again.");
+                if (packs[0] === false)
+                  error("Speech fell behind. Please try again.");
                 return;
               }
               queued++;
               pending = pending
                 .then(async () => {
                   if (now !== seq.current || streamFailed) return;
+                  const captionStart = performance.now();
                   const caption = await within(
                     invoke<string>("stream_audio", {
                       id: token,
@@ -682,13 +876,17 @@ function App() {
                     caption &&
                     caption !== partial
                   ) {
+                    if (!partial) sampleStage("caption", captionStart);
+                    const hint = spokenIntent(caption);
+                    if (hint) hints.add(hint);
                     partial = caption;
                     write(caption);
                   }
                 })
                 .catch((e) => {
                   if (now !== seq.current) return;
-                  if (packs[0]) streamFailed = true;
+                  sampleStage("caption", captureStart, false);
+                  if (packs[0] !== false) streamFailed = true;
                   else error(e);
                 })
                 .finally(() => {
@@ -700,14 +898,18 @@ function App() {
           if (now !== seq.current) return;
           rec.current = null;
           keys.current = false;
+          sampleStage("capture", captureStart);
+          const finishStart = performance.now();
           say(streaming ? "Finishing speech" : "Recognizing speech");
           view("waiting");
           try {
             if (streaming && !streamFailed) {
               try {
                 await within(pending, 1800);
+                sampleStage("drain", finishStart);
               } catch (e) {
-                if (!packs[0]) throw e;
+                sampleStage("drain", finishStart, false);
+                if (packs[0] === false) throw e;
                 streamFailed = true;
               }
             }
@@ -725,18 +927,24 @@ function App() {
                   2400,
                 );
                 if (now !== seq.current) return;
+                sampleStage("finish", finishStart);
                 phrase = final.text;
-                if (final.retry && !packs[0]) {
+                if (final.retry && packs[0] === false) {
                   write(phrase);
                   throw Error(
                     "Check the words or add multilingual speech in Settings → Downloads.",
                   );
                 }
                 retry = final.retry;
-                if (retry) write(phrase);
+                if (retry) {
+                  write(phrase);
+                  sampleStage("retry", finishStart);
+                }
               } catch (e) {
                 // A silent turn is not a signal to guess with another model.
-                if (!packs[0] || String(e).includes("didn’t catch")) throw e;
+                sampleStage("finish", finishStart, false);
+                if (packs[0] === false || String(e).includes("didn’t catch"))
+                  throw e;
                 streamFailed = true;
               }
             }
@@ -754,6 +962,7 @@ function App() {
                 15,
                 Math.ceil((pcm.length * 0.75) / 32000),
               );
+              const recoveryStart = performance.now();
               phrase = await within(
                 invoke<string>("transcribe", {
                   id: token,
@@ -761,8 +970,9 @@ function App() {
                   first: retry ? phrase : null,
                   language: prefs.language,
                 }),
-                8000 + seconds * 1000,
+                8000 + seconds * 1000 + (streamFailed ? 1550 : 0),
               );
+              sampleStage("recovery", recoveryStart);
             }
             if (now !== seq.current) return;
             if (
@@ -771,13 +981,38 @@ function App() {
               cancel();
               return;
             }
+            if (!phrase.trim())
+              throw Error("No final words arrived. Retry the request.");
+            const finalIntent = spokenIntent(phrase);
+            if (
+              (finalIntent && [...hints].some((h) => h !== finalIntent)) ||
+              (hints.has("negative") && finalIntent !== "negative") ||
+              (hints.has("question") && finalIntent !== "question")
+            ) {
+              write(phrase);
+              throw Error(
+                "I heard a different action at the end. Which command did you mean?",
+              );
+            }
             await submit(phrase, now, streamFailed);
           } catch (e) {
-            if (now === seq.current) error(e);
+            if (now === seq.current) {
+              sampleStage(
+                String(e).includes("edit your request.")
+                  ? "deadline"
+                  : "recovery",
+                finishStart,
+                false,
+              );
+              error(e);
+            }
           }
         },
         error: (message) => {
-          if (now === seq.current) error(message);
+          if (now === seq.current) {
+            sampleStage("lost", captureStart, false);
+            error(message);
+          }
         },
       });
     } catch (e) {
@@ -1050,6 +1285,43 @@ function App() {
                 />,
               )}
             </section>
+            <details>
+              <summary>Microphone options</summary>
+              <p className="caption">
+                {!packs.length
+                  ? "Verifying local models…"
+                  : packs[0]
+                    ? "Multilingual speech verified"
+                    : "Multilingual speech missing or damaged. Check Downloads."}
+              </p>
+              <section>
+                {row(
+                  "Input device",
+                  "Reconnect and select a device here.",
+                  <select
+                    aria-label="Input device"
+                    value={prefs.device}
+                    onChange={(e) => patch({ device: e.target.value })}
+                  >
+                    <option value="">Windows default</option>
+                    {devices.map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || "Microphone " + (i + 1)}
+                      </option>
+                    ))}
+                  </select>,
+                )}
+                {row(
+                  "Voice processing",
+                  "Echo cancellation, noise suppression and automatic gain.",
+                  <Toggle
+                    label="Voice processing"
+                    value={prefs.processed}
+                    onChange={(processed) => patch({ processed })}
+                  />,
+                )}
+              </section>
+            </details>
             <p className="caption">
               Tap the waveform or press Ctrl + Shift + Space. Defri stops at a
               pause or after 28 seconds. Enable hands-free mode in the bar menu
@@ -1072,6 +1344,28 @@ function App() {
             </section>
             <details>
               <summary>Individual permissions</summary>
+              {row(
+                "Preview only",
+                "See the next action without running it.",
+                <Toggle
+                  label="Preview only"
+                  value={prefs.preview}
+                  onChange={(preview) => patch({ preview })}
+                />,
+              )}
+              {row(
+                "Text entry",
+                "Verified batches for an empty Notepad document.",
+                <select
+                  aria-label="Text entry"
+                  value={prefs.batch}
+                  onChange={(e) => patch({ batch: Number(e.target.value) })}
+                >
+                  <option value={32}>Small batches</option>
+                  <option value={256}>Fast</option>
+                  <option value={512}>Fastest</option>
+                </select>,
+              )}
               <section>
                 {(["launch", "browse", "note", "type", "click"] as const).map(
                   (k) => (
@@ -1111,9 +1405,9 @@ function App() {
                         ? "Verifying…"
                         : progress + "% downloaded"
                       : [
-                          "Urdu and automatic detection · 181 MiB",
-                          "Local answers · 508 MiB",
-                          "Images · 196 MiB · Needs Guidance",
+                          "181 MiB · ggerganov · MIT",
+                          "508 MiB · Unsloth · Apache 2.0",
+                          "196 MiB · Unsloth · Apache 2.0",
                         ][i],
                     packs[i] ? (
                       <Check />
@@ -1204,13 +1498,23 @@ function App() {
             <details>
               <summary>Local performance</summary>
               <p className="caption">
-                Last 64 measurements in memory. No audio or command text.
+                Defri 0.7 · {prefs.language} ·{" "}
+                {prefs.processed ? "Processed" : "Raw"} ·{" "}
+                {devices.find((d) => d.deviceId === prefs.device)?.label ||
+                  "Windows default"}
+                . Timings stay in memory without audio or command text.
               </p>
-              {hw?.timings?.length ? (
-                timings(hw.timings)
-              ) : (
-                <p className="caption">No measurements yet.</p>
-              )}
+              {timings([...(hw?.timings || []), ...samples.current])}
+              <button
+                onClick={() => {
+                  samples.current = [];
+                  void invoke<Hardware>("hardware", { clear: true })
+                    .then(hardware)
+                    .catch(() => {});
+                }}
+              >
+                Clear measurements
+              </button>
             </details>
           </>
         )}
@@ -1274,8 +1578,8 @@ function App() {
   const listening =
     screen === "receipt" ? (
       <div className="receipt" role="status">
-        <Check />
-        <b>{status}</b>
+        {unverified.current ? <Eye /> : <Check />}
+        <b title={status}>{status}</b>
       </div>
     ) : (
       <div className="listening">
@@ -1296,6 +1600,11 @@ function App() {
             {live && loop && <small>Hands-free</small>}
           </div>
           {live && <Wave active />}
+          {screen === "waiting" && draft && (
+            <button aria-label="Pause task" onClick={pauseTask}>
+              <Pause />
+            </button>
+          )}
           <div className="grow" />
           <button aria-label="Stop" onClick={cancel}>
             <X />
@@ -1314,7 +1623,7 @@ function App() {
     history: "Recent activity",
     review: "Review action",
     result: result?.title,
-    error: "Couldn’t finish",
+    error: needsClarification(status) ? "Please clarify" : "Couldn’t finish",
   }[
     screen as
       "type" | "window" | "commands" | "history" | "review" | "result" | "error"
@@ -1397,6 +1706,31 @@ function App() {
             <p className="caption">
               The last 25 results stay in memory until you quit.
             </p>
+            {jobs.length > 0 && (
+              <section>
+                {jobs.map((job, i) => (
+                  <button
+                    key={i}
+                    className="item"
+                    onClick={() => {
+                      setJobs((list) => list.filter((_, n) => n !== i));
+                      input(job.prompt);
+                    }}
+                  >
+                    <div>
+                      <span>{job.note}</span>
+                      <small>{job.prompt.slice(0, 65)}</small>
+                    </div>
+                    <ChevronRight />
+                  </button>
+                ))}
+              </section>
+            )}
+            {jobs.length > 0 && (
+              <button onClick={() => setJobs([])}>
+                Clear queued and paused tasks
+              </button>
+            )}
             {entries.length ? (
               <>
                 <section>
@@ -1457,6 +1791,18 @@ function App() {
               }}
             />
             <div className="buttons">
+              <button
+                aria-label="Queue task"
+                disabled={!draft.trim()}
+                onClick={() => {
+                  keepTask(draft, "Queued");
+                  write("");
+                  view("history");
+                }}
+              >
+                <History />
+                Queue
+              </button>
               <button onClick={() => view("commands")}>
                 <Command />
                 Examples
@@ -1604,11 +1950,20 @@ function App() {
                 : titles[plan.kind]}
             </b>
             <div className="detail" dir="auto">
-              {[plan.app, plan.name, plan.url, plan.label, plan.text]
+              {[
+                plan.preview ? "Preview only" : undefined,
+                plan.progress,
+                plan.app,
+                plan.name,
+                plan.url,
+                plan.label,
+                plan.text,
+                plan.effect,
+              ]
                 .filter(Boolean)
                 .join("\n")}
             </div>
-            {plan.kind === "click" && (
+            {plan.kind === "click" && !plan.effect && (
               <small>
                 This may submit data or change settings. Verify the selected
                 control.
@@ -1625,16 +1980,22 @@ function App() {
                   Correct
                 </button>
               )}
-              <button className="primary" onClick={() => void approve()}>
-                {plan.kind === "note" ? (
-                  <>
-                    <FolderOpen />
-                    Choose folder
-                  </>
-                ) : (
-                  "Approve once"
-                )}
-              </button>
+              {plan.preview ? (
+                <button className="primary" onClick={cancel}>
+                  Done
+                </button>
+              ) : (
+                <button className="primary" onClick={() => void approve()}>
+                  {plan.kind === "note" ? (
+                    <>
+                      <FolderOpen />
+                      Choose folder
+                    </>
+                  ) : (
+                    "Approve once"
+                  )}
+                </button>
+              )}
             </div>
           </>
         )}

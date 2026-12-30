@@ -202,7 +202,7 @@ fn navigate(
             if GetAncestor(child, GA_ROOT) != h {
                 return Err("Window is covered.".into());
             }
-            if !background && speed > 0 {
+            if !background {
                 glide(h, pt, speed, gate, id)?;
                 if check(t)? != h || WindowFromPoint(pt) != child {
                     return Err("Scroll target changed.".into());
@@ -210,6 +210,10 @@ fn navigate(
             }
             gate.check(id)?;
             let delta = if op == Up { 360i32 } else { -360 };
+            if !background {
+                input::wheel(h,pt,delta,gate,id)?;
+                return Ok("Scroll sent".into());
+            }
             PostMessageW(
                 Some(child),
                 WM_MOUSEWHEEL,
@@ -236,27 +240,8 @@ fn navigate(
             Reload => &[VK_CONTROL, VK_R],
             _ => return Err("Unsupported navigation.".into()),
         };
-        let key = |v, flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: v,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        };
-        let inputs: Vec<_> = chord
-            .iter()
-            .map(|&v| key(v, KEYBD_EVENT_FLAGS(0)))
-            .chain(chord.iter().rev().map(|&v| key(v, KEYEVENTF_KEYUP)))
-            .collect();
-        gate.check(id)?;
-        if check(t)? != GetForegroundWindow()
-            || SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != inputs.len() as u32
-        {
-            return Err("Browser shortcut interrupted.".into());
-        }
+        if check(t)?!=GetForegroundWindow(){return Err("Browser changed.".into());}
+        input::chord(h,chord,gate,id)?;
         Ok("Browser shortcut sent".into())
     }
 }
@@ -336,6 +321,7 @@ pub fn control(
     let h = check(&t)?;
     gate.check(id)?;
     unsafe {
+        let mut clicked=false;
         let was_minimized = IsIconic(h).as_bool();
         if was_minimized && op != Restore {
             return Err("Window already minimized.".into());
@@ -362,10 +348,13 @@ pub fn control(
                 if check(&t)? != h || caption(h, op) != Some(pt) {
                     return Err("Window moved. Action cancelled.".into());
                 }
+                input::click(h,pt,gate,id)?;
+                clicked=true;
             }
         }
         gate.check(id)?;
         if op == Close {
+            if clicked {return Ok("Close requested. Check for unsaved work.".into());}
             PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| e.to_string())?;
             return Ok("Close requested. Check the app for unsaved work.".into());
         }
@@ -386,7 +375,7 @@ pub fn control(
             Maximize => SW_MAXIMIZE,
             _ => SW_RESTORE,
         };
-        if (!background || matches!(op, Minimize | Restore)) && !ShowWindowAsync(h, show).as_bool()
+        if !clicked && (!background || matches!(op, Minimize | Restore)) && !ShowWindowAsync(h, show).as_bool()
         {
             return Err("Windows declined the request.".into());
         }
@@ -594,6 +583,7 @@ mod tests {
     }
     #[test]
     fn native_window_round_trip() {
+        let _desktop=DESKTOP_TEST.lock().unwrap_or_else(|e|e.into_inner());
         if std::env::var_os("DEFRI_TEST_WAV").is_none() {
             return;
         }
@@ -630,6 +620,7 @@ mod tests {
             unsafe { GetCursorPos(&mut pt).unwrap() };
             pt
         };
+        input::interrupt_fixture_drag(&target,pid).unwrap();
         let before = cursor();
         for op in [WindowOp::Center, WindowOp::Minimize, WindowOp::Restore] {
             control(op, target.clone(), 100, &gate, id, true).unwrap();

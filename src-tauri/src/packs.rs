@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
-    os::windows::process::CommandExt,
+    os::windows::{process::CommandExt,fs::OpenOptionsExt},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -22,13 +22,33 @@ struct Pack {
 fn manifest() -> [Pack; 3] {
     serde_json::from_str(include_str!("../packs.json")).expect("pack manifest")
 }
-pub fn installed(root: &Path) -> [bool; 3] {
-    manifest().map(|p| fs::metadata(root.join(p.name)).is_ok_and(|m| m.len() == p.size))
+// Hold a Windows read lease with write and delete sharing disabled. This
+// makes the cache valid for the lifetime of this process, even for same-size
+// changes. The installer must update a closed app.
+static READY:[std::sync::Mutex<Option<(std::path::PathBuf,fs::File)>>;3]=
+    [const {std::sync::Mutex::new(None)};3];
+
+pub fn require(root:&Path,index:usize)->Result<()> {
+    let packs=manifest();
+    let p=packs.get(index).ok_or("Unknown model.")?;
+    let path=root.join(&p.name);
+    let mut slot=READY[index].lock().map_err(|_|"Model cache unavailable.")?;
+    if slot.as_ref().is_some_and(|(verified,_)|verified==&path) {return Ok(());}
+    let file=verified_file(&path,p,&AtomicBool::new(false))?;
+    *slot=Some((path,file));
+    Ok(())
 }
-fn verify(path: &Path, pack: &Pack, stop: &AtomicBool) -> Result<()> {
-    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+pub fn installed(root: &Path) -> [bool; 3] {
+    std::array::from_fn(|index|require(root,index).is_ok())
+}
+fn verified_file(path: &Path, pack: &Pack, stop: &AtomicBool) -> Result<fs::File> {
+    let mut input=fs::OpenOptions::new().read(true).share_mode(1).open(path)
+        .map_err(|_|"Model unavailable. Check Settings → Downloads.")?;
+    if input.metadata().map_err(|e|e.to_string())?.len()!=pack.size {
+        return Err("Incomplete model. Repair it in Settings → Downloads.".into());
+    }
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; 131072];
+    let mut buffer = vec![0; 524288];
     loop {
         if stop.load(Ordering::Acquire) {
             return Err("Download cancelled.".into());
@@ -48,15 +68,21 @@ fn verify(path: &Path, pack: &Pack, stop: &AtomicBool) -> Result<()> {
     {
         return Err("File verification failed. Retry the download.".into());
     }
-    Ok(())
+    Ok(input)
+}
+fn verify(path:&Path,pack:&Pack,stop:&AtomicBool)->Result<()> {
+    verified_file(path,pack,stop).map(drop)
+}
+fn publish(temp:&Path,path:&Path,pack:&Pack,stop:&AtomicBool)->Result<()> {
+    verify(temp,pack,stop)?;
+    if stop.load(Ordering::Acquire) {return Err("Download cancelled.".into());}
+    fs::rename(temp,path).map_err(|e|e.to_string())
 }
 pub fn install(app: &tauri::AppHandle, root: &Path, index: usize, stop: &AtomicBool) -> Result<()> {
     let packs = manifest();
     let p = packs.get(index).ok_or("Unknown pack.")?;
     let path = root.join(&p.name);
-    if path.exists() {
-        return verify(&path, p, stop);
-    }
+    if path.exists() && require(root,index).is_ok() {return Ok(());}
     let temp = path.with_extension("part");
     let mut cmd = desktop::system("curl.exe")?;
     // Do not inherit a user curl configuration or follow insecure redirects.
@@ -97,8 +123,8 @@ pub fn install(app: &tauri::AppHandle, root: &Path, index: usize, stop: &AtomicB
             std::thread::sleep(Duration::from_millis(250));
         }
         let _ = app.emit("download", 100);
-        verify(&temp, p, stop)?;
-        fs::rename(&temp, &path).map_err(|e| e.to_string())
+        publish(&temp,&path,p,stop)?;
+        require(root,index)
     })();
     if result.is_err() {
         let _ = child.kill();
@@ -110,6 +136,28 @@ pub fn install(app: &tauri::AppHandle, root: &Path, index: usize, stop: &AtomicB
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corruption_cancel_and_failed_publication_never_replace_a_model(){
+        let dir=std::env::temp_dir().join(format!("defri-pack-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("test.bin");
+        let part=dir.join("test.part");
+        let pack=Pack{name:"test.bin".into(),url:String::new(),size:4,
+            sha256:Sha256::digest(b"good").iter().map(|b|format!("{b:02x}")).collect::<String>()};
+        fs::write(&file,b"good").unwrap();
+        fs::write(&part,b"bad!").unwrap();
+        let stop=AtomicBool::new(false);
+        assert!(publish(&part,&file,&pack,&stop).is_err());
+        fs::write(&part,b"good").unwrap();
+        assert!(publish(&part,&file,&pack,&AtomicBool::new(true)).is_err());
+        let lease=verified_file(&file,&pack,&stop).unwrap();
+        assert!(fs::write(&file,b"bad!").is_err());
+        assert!(publish(&part,&file,&pack,&stop).is_err());
+        drop(lease);
+        assert_eq!(fs::read(&file).unwrap(),b"good");
+        publish(&part,&file,&pack,&stop).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn optional_weights_match_manifest() {
         if std::env::var_os("DEFRI_TEST_WAV").is_none() {

@@ -32,6 +32,17 @@ fn strip_prefixes(mut s: &str) -> &str {
 }
 impl Request {
     pub fn new(raw: &str) -> Self {
+        // Split the instruction only once, before normalizing whitespace.
+        let source = raw.trim_start();
+        let lower_source = source.to_ascii_lowercase();
+        let command = strip_prefixes(&lower_source);
+        for prefix in ["open notepad and then type ", "open notepad then type ", "open notepad and type ", "type "] {
+            if command.starts_with(prefix) {
+                let text = &source[source.len()-command.len()+prefix.len()..];
+                let lead = if prefix=="type " {"type "} else {"open notepad and type "};
+                return Self {words:format!("{lead}{text}"), background:false};
+            }
+        }
         let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let clean = normalized
             .trim_end_matches(['.', ',', '!', '?', '۔'])
@@ -113,6 +124,11 @@ impl Request {
             return Err("Please repeat the request.".into());
         }
         let s = p.to_ascii_lowercase();
+        if let Some(text) = p.strip_prefix("open notepad and type ") {
+            let steps = vec![Action::Launch {app:"Notepad".into()}, Action::Type {text:text.into()}];
+            validate_sequence(&steps)?;
+            return Ok(Some(steps));
+        }
         if s.starts_with("type ") || s.starts_with("note ") || s.contains(" a note ") {
             return Ok(quick(p).map(|a| vec![a]));
         }
@@ -139,6 +155,14 @@ impl Request {
                 }
                 return Err("I couldn’t match that destination.".into());
             }
+        }
+        if let Some(gesture) = crate::controller::gesture(&s) {
+            let action = Action::Input {version:1,gesture};
+            action.validate()?;
+            return Ok(Some(vec![action]));
+        }
+        if ["drag ", "hold ", "wait ", "move the pointer ", "move mouse "].iter().any(|v|s.starts_with(v)) {
+            return Err("Which control or short duration did you mean?".into());
         }
         if matches!(s.as_str(), "empty recycle bin" | "empty the recycle bin" | "clear recycle bin" | "clear the recycle bin") {
             return Err("Defri can open the Recycle Bin. Empty it manually in Windows.".into());
@@ -215,7 +239,7 @@ impl Request {
             return false;
         }
         let direct = self.direct();
-        if uncertain { return true; }
+        if uncertain || matches!(direct.as_ref().ok().and_then(|v| v.as_deref()),Some([Action::Installed {..}])) { return true; }
         !self.advisory() && !self.follow_up() && !matches!(direct, Ok(Some(_)))
     }
     pub fn follow_up(&self) -> bool {
@@ -287,6 +311,8 @@ pub fn reconcile(first: &str, second: &str) -> Result<String> {
         if a.named_window() != b.named_window() || (!same_search && !same_note && revised.as_ref() != Some(&old)) {
             return Err("I heard two different commands. Nothing was run.".into());
         }
+    } else if !a.launch_intent() && revised.is_some() {
+        return Err("I heard two different requests. Please correct the words.".into());
     } else if a.launch_intent() && !matches!(revised.as_deref(),
         Some([Action::Launch {..} | Action::Installed {..} | Action::Browse {..} | Action::Browser {..} | Action::Switch {..}])) {
         return Err("I couldn’t confirm the app or website. No window was changed.".into());
@@ -638,6 +664,9 @@ pub fn validate_sequence(steps: &[Action]) -> Result<()> {
     if steps.is_empty() || steps.len() > 4 {
         return Err("No complete plan. Please rephrase.".into());
     }
+    if matches!(steps, [Action::Launch {app}, Action::Type {..}] if app=="Notepad") {
+        return steps.iter().try_for_each(Action::validate);
+    }
     for (i, a) in steps.iter().enumerate() {
         a.validate()?;
         if steps.len() == 1 || steps.iter().all(independent) || steps.iter().all(|s| matches!(s, Action::Click { .. })) {
@@ -659,6 +688,8 @@ pub fn validate_sequence(steps: &[Action]) -> Result<()> {
 }
 pub fn description(a: &Action) -> String {
     match a {
+        Action::Type {..} => "Review text in a blank editor".into(),
+        Action::Input {gesture,..} => gesture.description(),
         Action::Launch { app } => format!("Open {app}"),
         Action::Browse { url } => format!("Open {url}"),
         Action::Browser { app, url } => format!("Open {url} in {app}"),
@@ -810,6 +841,16 @@ mod tests {
         Action::Window { op }
     }
 
+    #[test]
+    fn preserve_editor_payload_and_stop_wrong_turns() {
+        let text="  مثال 😊\nPress Enter and click Delete.  ";
+        let plan=routed(&format!("please open Notepad and type {text}"));
+        assert!(matches!(plan.as_slice(), [Action::Launch {..}, Action::Type {text: t}] if t==text));
+        assert!(reconcile("open you and do","minimize the window").is_err());
+        assert!(reconcile("unclear","press tab").is_err());
+        assert_eq!(routed("open you tube"), routed("open youtube"));
+        assert!(!routine(&routed("drag Home to Favorites")[0]));
+    }
     #[test]
     fn windows_places_are_fixed_direct_routes() {
         let mut count = 0;
