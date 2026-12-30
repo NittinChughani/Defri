@@ -99,6 +99,7 @@ function timings(rows: Hardware["timings"] = []) {
 }
 
 const titles = {
+  input: "Desktop input",
   window: "Window control",
   switch: "Switch to app",
   launch: "Launch app",
@@ -113,7 +114,17 @@ const titles = {
   click: "Click control",
   answer: "Guidance",
 };
+type Outcome = {
+  outcome: "uncertain";
+  detail: string;
+  task: number;
+  step: number;
+};
+type Checkpoint = { task: number; step: number; stage: string; status: string };
 type Plan = {
+  preview?: boolean;
+  progress?: string;
+  effect?: string;
   step?: number;
   kind: keyof typeof titles;
   op?: string;
@@ -146,6 +157,10 @@ const defaults = {
   voice: true,
   speed: 100,
   instant: true,
+  preview: false,
+  batch: 256,
+  processed: true,
+  device: "",
   language: "en",
   rate: 0,
   light: false,
@@ -174,6 +189,9 @@ const commands = [
   ["See available controls", "Inspect window"],
   ["Highlight a button", "Highlight Back"],
   ["Use a control", "Click Back"],
+  ["Open and write", "Open Notepad and type Hello from Defri"],
+  ["Move pointer", "Move the pointer to Back"],
+  ["Use a keyboard shortcut", "Press Shift Tab"],
   ["Dictate in blank Notepad", "Type Hello from Defri"],
 ];
 const icon = <img className="logo" src="/touch.png" alt="" draggable={false} />;
@@ -257,6 +275,45 @@ function App() {
       setDownload(-1);
     }
   }
+  const checkpoint = useRef<Checkpoint | null>(null);
+  const [jobs, setJobs] = useState<{ prompt: string; note: string }[]>([]);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const permissions = {
+    ...prefs.allow,
+    inspect: prefs.window,
+    window: prefs.window,
+  };
+  function keepTask(prompt: string, note: string) {
+    if (prompt.trim())
+      setJobs((list) => [...list, { prompt, note }].slice(-12));
+  }
+  function pauseTask() {
+    const step = checkpoint.current;
+    keepTask(
+      draft,
+      step
+        ? "Paused at step " +
+            (step.step + 1) +
+            " · " +
+            step.stage +
+            ". Check prior changes."
+        : "Paused · Check prior changes.",
+    );
+    cancel();
+  }
+  function uncertain(result: Outcome) {
+    stopLoop();
+    off();
+    write("");
+    const item = {
+      title: "Check the result",
+      detail: result.detail,
+      time: Date.now(),
+    };
+    history((list) => [item, ...list].slice(0, 25));
+    display(item);
+    view("result");
+  }
   const [granting, ask] = useState(false),
     [warning, warn] = useState("");
   const [draft, write] = useState(""),
@@ -314,6 +371,7 @@ function App() {
   }
   function invalidate() {
     seq.current++;
+    checkpoint.current = null;
     rec.current?.cancel();
     rec.current = null;
     keys.current = false;
@@ -370,7 +428,7 @@ function App() {
     const now = seq.current;
     try {
       if (!native) throw Error();
-      const s = await microphone();
+      const s = await microphone(prefs.device, prefs.processed);
       release(s);
       if (now === seq.current) patch({ mic: true });
     } catch {
@@ -400,6 +458,12 @@ function App() {
       .then((p) => setPacks(p ?? []))
       .catch(() => {});
     const hooks = [
+      listen<Checkpoint>("task", ({ payload: t }) => {
+        if (t.task !== id.current) return;
+        checkpoint.current = t;
+        if (t.stage === "checking") say("Checking the result");
+        else if (t.stage === "acting") say("Working on step " + (t.step + 1));
+      }),
       listen<number>("download", (e) => setProgress(e.payload)),
       listen("summon", () => summon.current()),
       listen("release", () => up.current()),
@@ -424,6 +488,30 @@ function App() {
   }, [prefs.mic, prefs.language]);
   useEffect(() => {
     if (screen === "type") text.current?.focus();
+    if (screen === "settings" && navigator.mediaDevices?.enumerateDevices) {
+      let live = true;
+      const refresh = () =>
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (live)
+              setDevices(
+                devices.filter(
+                  (d) =>
+                    d.kind === "audioinput" &&
+                    d.deviceId &&
+                    d.deviceId !== "default",
+                ),
+              );
+          })
+          .catch(() => {});
+      refresh();
+      navigator.mediaDevices.addEventListener("devicechange", refresh);
+      return () => {
+        live = false;
+        navigator.mediaDevices.removeEventListener("devicechange", refresh);
+      };
+    }
   }, [screen]);
   useEffect(() => {
     if (!watch || !target || !native) return;
@@ -530,7 +618,8 @@ function App() {
       }
       const action = await invoke<Plan>("plan", {
         id: token,
-        prompt: value.trim(),
+        prompt: value,
+        preview: prefs.preview,
         guide: prefs.guide,
         allow: { ...prefs.allow, inspect: prefs.window, window: prefs.window },
         target: selected.current?.window ?? null,
@@ -542,12 +631,24 @@ function App() {
         void done("Guidance", action.text!, now, true);
         return;
       }
+      if (prefs.preview || action.preview) {
+        stopLoop();
+        propose({ ...action, preview: true });
+        view("review");
+        return;
+      }
       if (action.instant && !recovered && prefs.instant) {
-        const detail = await invoke<string>("approve", {
+        const detail = await invoke<string | Outcome>("approve", {
+          allow: permissions,
+          batch: prefs.batch,
           id: token,
           speed: prefs.motion ? prefs.speed : 0,
         });
         if (now !== seq.current) return;
+        if (typeof detail !== "string") {
+          uncertain(detail);
+          return;
+        }
         if (action.kind === "inspect" || action.kind === "focus") {
           void done(titles[action.kind], detail, now);
           return;
@@ -585,13 +686,19 @@ function App() {
     view("waiting");
     say(plan.kind === "note" ? "Choose a folder" : "Finishing your task");
     try {
-      const detail = await invoke<string | Plan>("approve", {
+      const detail = await invoke<string | Plan | Outcome>("approve", {
+        allow: permissions,
+        batch: prefs.batch,
         id: id.current,
         step: plan.step ?? 0,
         speed: prefs.motion ? prefs.speed : 0,
       });
       if (now !== seq.current) return;
       if (typeof detail !== "string") {
+        if ("outcome" in detail) {
+          uncertain(detail);
+          return;
+        }
         propose(detail);
         view("review");
         return;
@@ -649,6 +756,8 @@ function App() {
       let partial = "";
       rec.current = record({
         hold,
+        device: prefs.device,
+        processed: prefs.processed,
         unfinished: () =>
           /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch)$/i.test(
             partial,
@@ -1050,6 +1159,36 @@ function App() {
                 />,
               )}
             </section>
+            <details>
+              <summary>Microphone options</summary>
+              <section>
+                {row(
+                  "Input device",
+                  "Reconnect and select a device here.",
+                  <select
+                    aria-label="Input device"
+                    value={prefs.device}
+                    onChange={(e) => patch({ device: e.target.value })}
+                  >
+                    <option value="">Windows default</option>
+                    {devices.map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || "Microphone " + (i + 1)}
+                      </option>
+                    ))}
+                  </select>,
+                )}
+                {row(
+                  "Voice processing",
+                  "Echo cancellation, noise suppression and automatic gain.",
+                  <Toggle
+                    label="Voice processing"
+                    value={prefs.processed}
+                    onChange={(processed) => patch({ processed })}
+                  />,
+                )}
+              </section>
+            </details>
             <p className="caption">
               Tap the waveform or press Ctrl + Shift + Space. Defri stops at a
               pause or after 28 seconds. Enable hands-free mode in the bar menu
@@ -1072,6 +1211,28 @@ function App() {
             </section>
             <details>
               <summary>Individual permissions</summary>
+              {row(
+                "Preview only",
+                "See the next action without running it.",
+                <Toggle
+                  label="Preview only"
+                  value={prefs.preview}
+                  onChange={(preview) => patch({ preview })}
+                />,
+              )}
+              {row(
+                "Text entry",
+                "Verified batches for an empty Notepad document.",
+                <select
+                  aria-label="Text entry"
+                  value={prefs.batch}
+                  onChange={(e) => patch({ batch: Number(e.target.value) })}
+                >
+                  <option value={32}>Small batches</option>
+                  <option value={256}>Fast</option>
+                  <option value={512}>Fastest</option>
+                </select>,
+              )}
               <section>
                 {(["launch", "browse", "note", "type", "click"] as const).map(
                   (k) => (
@@ -1296,6 +1457,11 @@ function App() {
             {live && loop && <small>Hands-free</small>}
           </div>
           {live && <Wave active />}
+          {screen === "waiting" && draft && (
+            <button aria-label="Pause task" onClick={pauseTask}>
+              <Pause />
+            </button>
+          )}
           <div className="grow" />
           <button aria-label="Stop" onClick={cancel}>
             <X />
@@ -1397,6 +1563,31 @@ function App() {
             <p className="caption">
               The last 25 results stay in memory until you quit.
             </p>
+            {jobs.length > 0 && (
+              <section>
+                {jobs.map((job, i) => (
+                  <button
+                    key={i}
+                    className="item"
+                    onClick={() => {
+                      setJobs((list) => list.filter((_, n) => n !== i));
+                      input(job.prompt);
+                    }}
+                  >
+                    <div>
+                      {job.note}
+                      <small>{job.prompt.slice(0, 65)}</small>
+                    </div>
+                    <ChevronRight />
+                  </button>
+                ))}
+              </section>
+            )}
+            {jobs.length > 0 && (
+              <button onClick={() => setJobs([])}>
+                Clear queued and paused tasks
+              </button>
+            )}
             {entries.length ? (
               <>
                 <section>
@@ -1457,6 +1648,18 @@ function App() {
               }}
             />
             <div className="buttons">
+              <button
+                aria-label="Queue task"
+                disabled={!draft.trim()}
+                onClick={() => {
+                  keepTask(draft, "Queued");
+                  write("");
+                  view("history");
+                }}
+              >
+                <History />
+                Queue
+              </button>
               <button onClick={() => view("commands")}>
                 <Command />
                 Examples
@@ -1604,11 +1807,20 @@ function App() {
                 : titles[plan.kind]}
             </b>
             <div className="detail" dir="auto">
-              {[plan.app, plan.name, plan.url, plan.label, plan.text]
+              {[
+                plan.preview ? "Preview only" : undefined,
+                plan.progress,
+                plan.app,
+                plan.name,
+                plan.url,
+                plan.label,
+                plan.text,
+                plan.effect,
+              ]
                 .filter(Boolean)
                 .join("\n")}
             </div>
-            {plan.kind === "click" && (
+            {plan.kind === "click" && !plan.effect && (
               <small>
                 This may submit data or change settings. Verify the selected
                 control.
@@ -1625,16 +1837,22 @@ function App() {
                   Correct
                 </button>
               )}
-              <button className="primary" onClick={() => void approve()}>
-                {plan.kind === "note" ? (
-                  <>
-                    <FolderOpen />
-                    Choose folder
-                  </>
-                ) : (
-                  "Approve once"
-                )}
-              </button>
+              {plan.preview ? (
+                <button className="primary" onClick={cancel}>
+                  Done
+                </button>
+              ) : (
+                <button className="primary" onClick={() => void approve()}>
+                  {plan.kind === "note" ? (
+                    <>
+                      <FolderOpen />
+                      Choose folder
+                    </>
+                  ) : (
+                    "Approve once"
+                  )}
+                </button>
+              )}
             </div>
           </>
         )}

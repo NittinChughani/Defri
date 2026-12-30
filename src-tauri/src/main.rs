@@ -2,6 +2,7 @@
 #[cfg(windows)]
 mod app;
 mod core;
+mod controller;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]

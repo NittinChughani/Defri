@@ -1,3 +1,5 @@
+pub mod input;
+pub mod proof;
 pub mod window;
 mod programs;
 // Capture requires an attachment. Direct named commands can target a permitted active app.
@@ -187,7 +189,7 @@ fn search_label(label: &str) -> bool {
         | "search google" | "search query" | "search this site" | "تلاش")
 }
 
-fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64) -> Result<String> {
+fn search_control(t: &Target, action: &Action, proof: &[String], speed: u32, gate: &Gate, id: u64) -> Result<String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     if !matches!(t.app.as_str(), "Brave" | "Chrome" | "Edge" | "Firefox") {
         return Err("Use a supported browser with a visible search field.".into());
@@ -205,7 +207,7 @@ fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64)
         let point = POINT { x: (bounds.left + bounds.right)/2, y: (bounds.top + bounds.bottom)/2 };
         let verify = |focused: bool| -> Result<()> {
             gate.check(id)?;
-            if GetForegroundWindow() != t.checked()? || bounds.right <= bounds.left || bounds.bottom <= bounds.top
+            if proof.first()!=Some(&proof::fingerprint(&node)?) || GetForegroundWindow() != t.checked()? || bounds.right <= bounds.left || bounds.bottom <= bounds.top
                 || GetAncestor(WindowFromPoint(point), GA_ROOT) != h
                 || !node.CurrentBoundingRectangle().is_ok_and(|r| r == bounds)
                 || !node.CurrentName().is_ok_and(|n| n.to_string() == name)
@@ -220,9 +222,10 @@ fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64)
         };
         verify(false)?;
         if matches!(action, Action::SearchField { submit: false }) {
-            if speed > 0 { window::glide(h, point, speed, gate, id)?; }
+            window::glide(h, point, speed, gate, id)?;
             verify(false)?;
-            node.SetFocus().map_err(|e| e.to_string())?;
+            input::click(h,point,gate,id)?;
+            std::thread::sleep(Duration::from_millis(65));
             verify(true)?;
             return Ok("Focused the search field".into());
         }
@@ -239,15 +242,9 @@ fn search_control(t: &Target, action: &Action, speed: u32, gate: &Gate, id: u64)
                 } else { Err("Text could not be verified. Check the field.".into()) }
             }
             Action::SearchField { submit: true } if !current.trim().is_empty() => {
-                let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT { wVk: VK_RETURN, dwFlags: flags, ..Default::default() }
-                }};
-                let keys = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+                if proof.get(1)!=Some(&current) {return Err("The search changed after review.".into());}
                 verify(true)?;
-                if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_ESCAPE].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0)
-                    || GetForegroundWindow() != h || SendInput(&keys, std::mem::size_of::<INPUT>() as i32) != 2 {
-                    return Err("Search interrupted.".into());
-                }
+                input::chord(h,&[VK_RETURN],gate,id)?;
                 Ok("Sent Enter to the search field".into())
             }
             _ => Err("Type into an empty search field first. Use one short line.".into()),
@@ -535,6 +532,8 @@ pub fn wait_control(t: &Target, label: &str, gate: &Gate, id: u64) -> Result<()>
 }
 
 pub fn execute(
+    proof:&crate::controller::Evidence,
+    batch:usize,
     background: bool,
     action: Action,
     target: Option<Target>,
@@ -546,6 +545,7 @@ pub fn execute(
     gate.check(id)?;
     action.validate()?;
     match action {
+        Action::Input {gesture,..} => input::run(&target.ok_or("Choose a window.")?,&gesture,speed,gate,id),
         Action::Answer { text } => Ok(text),
         Action::Switch { app } => {
             let t = target.ok_or("No target window.")?;
@@ -594,7 +594,7 @@ pub fn execute(
         other => {
             let t = target.ok_or("Choose a window.")?;
             if matches!(other, Action::SearchField { .. } | Action::Type { .. }) && t.app != "Notepad" {
-                return search_control(&t, &other, speed, gate, id);
+                return search_control(&t, &other, &proof.controls, speed, gate, id);
             }
             let h = t.checked()?;
             let (_apt, ui) = automation()?;
@@ -623,10 +623,10 @@ pub fn execute(
                     if matches.next().is_some() {
                         return Err("Several controls match. Select a unique label.".into());
                     }
-                    let pat = node
-                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                        .map_err(|_| "This control does not support clicking.")?;
+                    if proof.controls.first()!=Some(&proof::fingerprint(node)?) {return Err("Control changed.".into());}
                     if background {
+                        let pat = node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                            .map_err(|_| "This control doesn’t support background clicks.")?;
                         gate.check(id)?;
                         t.checked()?;
                         if !node
@@ -683,10 +683,14 @@ pub fn execute(
                         {
                             return Err("Control changed. Click cancelled.".into());
                         }
+                        let under=ui.ElementFromPoint(point).map_err(|_|"Control is covered.")?;
+                        if !ui.CompareElements(node,&under).is_ok_and(|b|b.as_bool()) ||
+                            proof.controls.first()!=Some(&proof::fingerprint(node)?) || input::frame(&t)?!=proof.frame {
+                            return Err("The target under the pointer changed.".into());
+                        }
+                        input::click(h,point,gate,id)?;
                     }
-                    gate.check(id)?;
-                    pat.Invoke().map_err(|e| e.to_string())?;
-                    Ok(format!("Invoked “{label}”. Check the result in {}.", t.app))
+                    Ok(format!("Clicked “{label}”. Check the result in {}.", t.app))
                 },
                 Action::Type { text } if t.app == "Notepad" => unsafe {
                     let _ = SetForegroundWindow(h);
@@ -718,31 +722,23 @@ pub fn execute(
                         return Err("Focus a blank Notepad document first.".into());
                     }
                     t.checked()?;
-                    for unit in text
-                        .replace("\r\n", "\n")
-                        .replace('\n', "\r")
-                        .encode_utf16()
-                    {
-                        gate.check(id)?;
-                        if GetForegroundWindow() != h
-                            || GetAncestor(child, GA_ROOT) != h
-                            || !edit.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
-                        {
-                            return Err("Focus changed. Check for partial text.".into());
+                    let literal=normalized(&text).replace('\n', if typ=="edit" {"\r\n"} else {"\r"});
+                    let parts=literal_chunks(&literal,batch.clamp(16,512));
+                    let initial=window::last_input()?;
+                    let mut sent=0;
+                    for part in parts {
+                        gate.check(id).map_err(|_|format!("Stopped after {sent} characters. Check the editor."))?;
+                        if GetForegroundWindow()!=h || GetAncestor(child,GA_ROOT)!=h
+                            || window::last_input()?!=initial || !matches!(edit.CurrentIsPassword(),Ok(BOOL(0)))
+                            || !edit.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
+                        {return Err(format!("Typing paused after {sent} characters. Check the editor."));}
+                        let data:Vec<_>=part.encode_utf16().chain(Some(0)).collect();
+                        // EM_REPLACESEL is marshalled by Windows for standard edit controls.
+                        if SendMessageTimeoutW(child,0x00c2,WPARAM(1),LPARAM(data.as_ptr() as isize),
+                            SMTO_ABORTIFHUNG,300,None).0==0 {
+                            return Err(format!("Reached {sent} characters. Check for a partial insertion."));
                         }
-                        if SendMessageTimeoutW(
-                            child,
-                            WM_CHAR,
-                            WPARAM(unit as usize),
-                            LPARAM(0),
-                            SMTO_ABORTIFHUNG,
-                            300,
-                            None,
-                        )
-                        .0 == 0
-                        {
-                            return Err("Typing interrupted. Check the document.".into());
-                        }
+                        sent+=part.chars().count();
                     }
                     gate.check(id)?;
                     let mut actual = vec![0u16; text.len() * 2 + 2];
@@ -775,6 +771,16 @@ pub fn execute(
     }
 }
 
+fn literal_chunks(mut s:&str,limit:usize)->Vec<&str>{
+    let mut pieces=Vec::new();
+    while !s.is_empty() {
+        let mut end=s.char_indices().nth(limit.max(2)).map_or(s.len(),|(i,_)|i);
+        if s[..end].ends_with('\r') && s[end..].starts_with('\n') {end-=1;}
+        pieces.push(&s[..end]);
+        s=&s[end..];
+    }
+    pieces
+}
 fn normalized(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -782,6 +788,15 @@ fn normalized(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unicode_chunks_preserve_line_breaks_and_literals() {
+        let text="آپ 😊\r\nC++\t& ‘quoted’\n".repeat(90);
+        for size in [2,16,64,512] {
+            let chunks=literal_chunks(&text,size);
+            assert_eq!(chunks.concat(),text);
+            assert!(!chunks.iter().any(|s|s.ends_with('\r')));
+        }
+    }
     #[test]
     fn search_labels_exclude_passwords_and_address_bars() {
         assert!(search_label("Search YouTube"));

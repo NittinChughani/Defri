@@ -2,7 +2,8 @@ use crate::{
     core::{Action, Gate, Permissions, Result, WindowOp},
     desktop::{self, Target},
 };
-use crate::{model, packs, stream::Worker};
+use crate::{model, packs, stream::Worker, controller::{Task, Status, effect}};
+use crate::desktop::proof;
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,9 @@ struct RecentScroll {
     direction: WindowOp,
 }
 struct Pending {
+    task: Task,
+    permissions: Permissions,
+    preview: bool,
     step: usize,
     id: u64,
     steps: Vec<Action>,
@@ -61,6 +65,7 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     }
     let mut task = state.inference.lock().unwrap();
     let id = state.gate.start();
+    desktop::input::release_all();
     state.busy.store(window.is_some(), Ordering::Release);
     *state.active.lock().unwrap() = if window == Some(true) {
         desktop::window::foreground()
@@ -323,7 +328,10 @@ async fn plan(
     image: bool,
     area: desktop::Area,
     guide: bool,
+    preview:Option<bool>,
+    win:tauri::WebviewWindow,
 ) -> Result<Value> {
+    if win.label()!="main" {return Err("Use the main bar.".into());}
     let session = app.state::<Session>();
     session.gate.check(id)?;
     if target.is_some() && !allow.inspect {
@@ -334,6 +342,7 @@ async fn plan(
     }
     let request = crate::route::Request::new(&prompt);
     let background = request.background;
+    let preview=preview.unwrap_or(false);
     let active = session.active.lock().unwrap().clone();
     let recent = session.recent.lock().unwrap().take();
     let mut direct = if request.follow_up() && !guide {
@@ -494,6 +503,9 @@ async fn plan(
             return Err("This needs foreground control. No action was taken.".into());
         }
     }
+    if matches!(steps.as_slice(),[Action::Launch{..},Action::Type{..}]) && (target.is_some() || !allow.window) {
+        return Err("Enable Window access and detach the previous app before opening an editor.".into());
+    }
     let action = steps[0].clone();
     let mut response = serde_json::to_value(&action).map_err(err)?;
     if !planning && steps.len() == 1 && crate::route::routine(&action) {
@@ -526,7 +538,7 @@ async fn plan(
     }
     if matches!(
         action,
-        Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. } | Action::SearchField {..}
+        Action::Input {..} | Action::Inspect {} | Action::Focus { .. } | Action::Click { .. } | Action::Type { .. } | Action::SearchField {..}
     ) {
         if target.is_none() && allow.window && !background && !planning {
             target = active
@@ -559,10 +571,23 @@ async fn plan(
             response["text"].as_str().unwrap_or("Keep pointer in place")
         ));
     }
+    if matches!(action, Action::Answer {..}) {return Ok(response);}
+    if preview {response["instant"]=json!(false);response["preview"]=json!(true);}
+    if let Some(info)=effect(&action) {response["effect"]=json!(info);}
+    let inspect=action.clone();
+    let attached=target.clone();
+    let owner=app.clone();
+    let evidence=tauri::async_runtime::spawn_blocking(move || {
+        proof::evidence(&inspect, attached.as_ref(), &owner.state::<Session>().gate,id)
+    }).await.map_err(err)??;
+    if matches!(action,Action::SearchField{submit:true}) {response["text"]=json!(evidence.controls.get(1));}
+    let task=Task::new(id,evidence);
     let mut pending = session.pending.lock().unwrap();
     session.gate.check(id)?;
-    if !matches!(action, Action::Answer { .. }) {
+    let _=app.emit_to("main","task",task.event("observed",Status::Accepted));
+    if !preview {
         *pending = Some(Pending {
+            permissions:allow,preview,task,
             step: 0,
             id,
             steps,
@@ -573,11 +598,13 @@ async fn plan(
     Ok(response)
 }
 #[tauri::command]
-async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>) -> Result<Value> {
+async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>, allow:Permissions, batch:usize, win:tauri::WebviewWindow) -> Result<Value> {
+    if win.label()!="main" {return Err("Use the main bar.".into());}
     let state = app.state::<Session>();
     let Pending {
+        mut task, permissions,preview,
         steps,
-        target,
+        mut target,
         background,
         step: index,
         ..
@@ -592,7 +619,15 @@ async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>) -> Re
         }
         pending.take().unwrap()
     };
+    if preview || permissions!=allow {return Err("Permissions changed. Review again.".into());}
+    task.check(&state.gate)?;
     if let Action::Focus { label } = steps[0].clone() {
+        allow.check(&steps[0])?;
+        let t=target.clone();
+        let item=steps[0].clone();
+        let owner=app.clone();
+        let fresh=tauri::async_runtime::spawn_blocking(move||proof::evidence(&item,t.as_ref(),&owner.state::<Session>().gate,id)).await.map_err(err)??;
+        task.authorize(&state.gate,0,fresh)?;
         return reticle(app, id, target.ok_or("Select a window first.")?, label)
             .await
             .map(Value::String);
@@ -613,56 +648,77 @@ async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>) -> Re
         } else {
             None
         };
-        let mut results = Vec::new();
-        for (i, action) in steps.iter().enumerate().skip(index) {
-            session.gate.check(id)?;
-            if i > index && !crate::route::independent(action) {
-                let t = target.as_ref().ok_or("Missing window.")?;
-                if let Action::Click { label } = action {
-                    desktop::wait_control(t, label, &session.gate, id)
-                        .map_err(|e| format!("{i} clicks sent. {e}"))?;
-                    let mode = if background { "Background · " } else { "" };
-                    let review = json!({"kind":"click","label":label,"name":t.title,"step":i,
-                        "text":format!("{mode}Step {} of {}", i+1,steps.len())});
-                    let mut pending = session.pending.lock().unwrap();
-                    session.gate.check(id)?;
-                    *pending = Some(Pending {
-                        step: i,
-                        id,
-                        steps,
-                        target,
-                        background,
-                    });
-                    return Ok(review);
-                }
-                if !background && desktop::window::foreground().as_ref() != Some(t) {
-                    return Err(format!("{i} steps finished. The active window changed."));
-                }
+        let mut results=Vec::new();
+        let gate=&session.gate;
+        let emit=|task:&Task,stage,status|{let _=app.emit_to("main","task",task.event(stage,status));};
+        for (i,action) in steps.iter().enumerate().skip(index) {
+            task.check(gate)?;
+            allow.check(action)?;
+            action.validate()?;
+            let bound=matches!(action,Action::Type{..}|Action::Input{..}|Action::SearchField{..}|Action::Click{..});
+            if bound && !background && desktop::window::foreground().as_ref()!=target.as_ref() {
+                emit(&task,"focus_changed",Status::Rejected);
+                return Err("The foreground window changed. Check the target again.".into());
             }
-            let start = std::time::Instant::now();
-            let result = desktop::execute(
-                background,
-                action.clone(),
-                target.clone(),
-                dir.clone(),
-                speed,
-                &session.gate,
-                id,
-            );
-            session
-                .timings
-                .lock()
-                .unwrap()
-                .record("execute", start.elapsed(), result.is_ok());
-            match result {
-                Ok(message) => results.push(message),
-                Err(e) if !results.is_empty() => {
-                    return Err(format!(
-                        "{} steps finished. Stopped because {e}",
-                        results.len()
-                    ))
+            let fresh=proof::evidence(action,target.as_ref(),gate,id)?;
+            if let Err(e)=task.authorize(gate,i,fresh) {
+                emit(&task,"stale",Status::Rejected);
+                return Err(e);
+            }
+            emit(&task,"acting",Status::Accepted);
+            let start=std::time::Instant::now();
+            let result=desktop::execute(&task.evidence,batch,background,action.clone(),target.clone(),dir.clone(),speed,gate,id);
+            session.timings.lock().unwrap().record("execute",start.elapsed(),result.is_ok());
+            let message=match result {
+                Ok(v)=>v,
+                Err(e)=>{
+                    emit(&task,"stopped",if gate.check(id).is_err(){Status::Interrupted}else{Status::Rejected});
+                    return Err(if i==0 {e} else {format!("{i} steps completed. {e}")});
                 }
-                Err(e) => return Err(e),
+            };
+            task.check(gate)?;
+            emit(&task,"checking",Status::Accepted);
+            let mut outcome=proof::verify(action,target.as_ref(),message,allow.inspect,gate,id)?;
+            if let Some(observed)=outcome.target.as_ref().or(target.as_ref()) {
+                if let Ok(frame)=desktop::input::frame(observed) {task.observed(frame);}
+            }
+            let next=steps.get(i+1);
+            if let Some(Action::Click{label})=next {
+                let t=target.as_ref().ok_or("Missing window.")?;
+                desktop::wait_control(t,label,gate,id).map_err(|e|format!("Click sent. {e}"))?;
+                outcome.status=Status::Completed;
+            }
+            task.check(gate)?;
+            emit(&task,"observed",outcome.status);
+            results.push(outcome.message);
+            let Some(next)=next else {
+                if outcome.status==Status::Uncertain {
+                    return Ok(json!({"outcome":"uncertain","detail":results.join(" · "),"step":i,"task":id}));
+                }
+                break;
+            };
+            if outcome.status!=Status::Completed {
+                return Err(format!("{} · Result unverified. Remaining steps paused.",results.join(" · ")));
+            }
+            if matches!(next, Action::Type{..}) {
+                target=Some(outcome.target.filter(|t|t.app=="Notepad").ok_or("Couldn’t verify a focused editor.")?);
+            }
+            if !crate::route::independent(next) && !background && desktop::window::foreground().as_ref()!=target.as_ref() {
+                return Err(format!("{} steps completed. Window changed.",i+1));
+            }
+            let fresh=proof::evidence(next,target.as_ref(),gate,id)?;
+            task.advance(outcome.status,fresh)?;
+            emit(&task,"observed",Status::Accepted);
+            if matches!(next,Action::Click{..}|Action::Type{..}) {
+                let mut review=serde_json::to_value(next).map_err(err)?;
+                review["name"]=json!(target.as_ref().map(|t|&t.title));
+                review["effect"]=json!(effect(next));
+                review["step"]=json!(i+1);
+                review["progress"]=json!(format!("{}Step {} of {}",if background{"Background · "}else{""},i+2,steps.len()));
+                let mut pending=session.pending.lock().unwrap();
+                gate.check(id)?;
+                *pending=Some(Pending{task,permissions,preview,step:i+1,id,steps,target,background});
+                return Ok(review);
             }
         }
         if let (
@@ -692,6 +748,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .on_window_event(|w, event| {
             if w.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                stop(w.state());
                 w.app_handle().exit(0)
             }
         })

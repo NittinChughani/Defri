@@ -1,13 +1,14 @@
 // Microphone access is limited to a permission check or a visible listening turn.
-export async function microphone() {
+export async function microphone(device = "", processed = true) {
   if (!navigator.mediaDevices?.getUserMedia)
     throw Error("Microphone access requires the Windows app.");
   return navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
+      ...(device ? { deviceId: { exact: device } } : {}),
+      echoCancellation: processed,
+      noiseSuppression: processed,
+      autoGainControl: processed,
     },
     video: false,
   });
@@ -27,6 +28,8 @@ type Events = {
   meter: (peak: number) => void;
   chunk?: (audio: string) => void;
   hold: boolean;
+  device: string;
+  processed: boolean;
   unfinished: () => boolean;
   done: (audio: () => string) => void;
   error: (message: string) => void;
@@ -50,7 +53,12 @@ export function record(events: Events): Recorder {
     }
   }, 500);
   const pcm = new Int16Array(16000 * 28);
-  const timeout = window.setTimeout(() => finish(), 31000);
+  const timeout = window.setTimeout(() => {
+    if (!closed) {
+      dispose();
+      events.error("Capture timed out. Please use a shorter request.");
+    }
+  }, 31000);
   function dispose() {
     closed = true;
     window.clearTimeout(timeout);
@@ -81,7 +89,7 @@ export function record(events: Events): Recorder {
       ctx = new AudioContext({ sampleRate: 16000 });
       await ctx.resume();
       if (closed) return;
-      stream = await microphone();
+      stream = await microphone(events.device, events.processed);
       if (closed) {
         release(stream);
         return;
@@ -125,7 +133,10 @@ export function record(events: Events): Recorder {
           quiet++;
         }
         if (size + data.length > pcm.length) {
-          finish();
+          dispose();
+          events.error(
+            "The recording reached 28 seconds. Please split the request.",
+          );
           return;
         }
         pcm.set(data, size);

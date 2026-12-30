@@ -11,6 +11,7 @@ pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
+    Input { version: u8, gesture: crate::controller::Gesture },
     Launch { app: String },
     Installed { app: String },
     Window { op: WindowOp },
@@ -82,7 +83,8 @@ impl WindowOp {
         )
     }
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Permissions {
     pub inspect: bool,
     #[serde(default)]
@@ -96,6 +98,7 @@ pub struct Permissions {
 impl Permissions {
     pub fn check(&self, action: &Action) -> Result<()> {
         let allowed = match action {
+            Action::Input { .. } => self.window && self.inspect && self.click,
             Action::Answer { .. } => true,
             Action::Window { .. } | Action::Switch { .. } => self.window,
             Action::Launch { .. } | Action::Installed { .. } => self.launch,
@@ -123,6 +126,7 @@ impl Action {
                 })
         };
         let valid = match self {
+            Self::Input {version,gesture} => *version == 1 && gesture.valid(),
             Self::Switch { app } => matches!(
                 app.as_str(),
                 "Chrome" | "Edge" | "Firefox" | "Brave" | "Notepad" | "Calculator"
@@ -197,7 +201,11 @@ fn safe_name(s: &str) -> bool {
             && upper.as_bytes()[3].is_ascii_digit())
 }
 pub fn quick(prompt: &str) -> Option<Action> {
-    let p = prompt.trim();
+    let p = prompt.trim_start();
+    if p.get(..5).is_some_and(|v|v.eq_ignore_ascii_case("type ")) {
+        return Some(Action::Type {text:p[5..].into()});
+    }
+    let p = p.trim_end();
     let p = if p
         .get(..7)
         .is_some_and(|x| x.eq_ignore_ascii_case("please "))
