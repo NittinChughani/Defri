@@ -128,7 +128,15 @@ fn stable_wait(t:&Target,gate:&Gate,id:u64,ms:u32)->Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-pub fn run(t:&Target,g:&Gesture,speed:u32,gate:&Gate,id:u64)->Result<String>{
+fn check_under_pointer(p:POINT,review:&crate::controller::Evidence,index:usize)->Result<()> {
+    let (_apt,ui)=automation()?;
+    let under=unsafe{ui.ElementFromPoint(p)}.map_err(|_|"Control is covered.")?;
+    if review.controls.get(index)!=Some(&proof::fingerprint(&under)?) {
+        return Err("Another control is covering the reviewed target.".into());
+    }
+    Ok(())
+}
+pub fn run(t:&Target,g:&Gesture,review:&crate::controller::Evidence,speed:u32,gate:&Gate,id:u64)->Result<String>{
     let h=t.checked()?;
     gate.check(id)?;
     if window::foreground().as_ref()!=Some(t) {return Err("The target is no longer active.".into());}
@@ -139,6 +147,7 @@ pub fn run(t:&Target,g:&Gesture,speed:u32,gate:&Gate,id:u64)->Result<String>{
             let p=center(t,label,gate,id)?;
             window::glide(h,p,speed,gate,id)?;
             if center(t,label,gate,id)?!=p {return Err("Control moved.".into());}
+            check_under_pointer(p,review,0)?;
             hit(h,p)?;
             Ok(format!("Pointer at {label}"))
         }
@@ -151,12 +160,15 @@ pub fn run(t:&Target,g:&Gesture,speed:u32,gate:&Gate,id:u64)->Result<String>{
             if center(t,from,gate,id)?!=a || center(t,to,gate,id)?!=b || frame(t)?!=before {
                 return Err("Drag target changed.".into());
             }
+            check_under_pointer(b,review,1)?;
+            check_under_pointer(a,review,0)?;
             hit(h,a)?;
             let down=press(h,&[Button::Left],gate,id,true)?;
             window::glide(h,b,speed.max(50),gate,id)?;
             hit(h,b)?;
             gate.check(id)?;
             if frame(t)?!=before || t.checked()?!=h {return Err("Window moved during drag.".into());}
+            // Never hold a button while waiting on a UIA provider.
             drop(down);
             Ok("Drag released. Check the resulting position.".into())
         }
@@ -181,6 +193,54 @@ pub fn run(t:&Target,g:&Gesture,speed:u32,gate:&Gate,id:u64)->Result<String>{
             Ok("Window stayed in focus".into())
         }
     }
+}
+// Exercise a real interrupted button-down only inside the hosted Windows
+// runner and only over the verified, newly created test child.
+#[cfg(test)]
+pub fn interrupt_fixture_drag(t:&Target,child:u32)->Result<()> {
+    if std::env::var("GITHUB_ACTIONS").as_deref()!=Ok("true") {return Ok(());}
+    let h=HWND(t.id as _);
+    let mut pid=0;
+    unsafe {GetWindowThreadProcessId(h,Some(&mut pid));}
+    if pid!=child || pid!=t.pid || child==0 || !t.title.starts_with("Defri native window test ") {
+        return Err("Not a disposable child.".into());
+    }
+    let f=frame(t)?;
+    let a=POINT{x:f.x+f.w/4,y:f.y+f.h/2};
+    let b=POINT{x:f.x+3*f.w/4,y:a.y};
+    let gate=Gate::default();
+    let id=gate.start();
+    unsafe { let _=SetForegroundWindow(h); }
+    window::glide(h,a,150,&gate,id)?;
+    hit(h,a)?;
+    let guard=press(h,&[Button::Left],&gate,id,true)?;
+    let down=||unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)<0};
+    for _ in 0..25 {
+        if down(){break;}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !down(){return Err("No button down observed.".into());}
+    let interrupted=std::thread::scope(|scope|{
+        let stop=scope.spawn(||{
+            std::thread::sleep(Duration::from_millis(72));
+            gate.start();
+            release_all();
+        });
+        let result=window::glide(h,b,50,&gate,id);
+        stop.join().unwrap();
+        result
+    });
+    drop(guard);
+    let mut current=POINT::default();
+    unsafe {GetCursorPos(&mut current).map_err(|e|e.to_string())?;}
+    if interrupted!=Err("Stopped".to_string()) || current==b || current==a {
+        return Err(format!("Expected an interrupted drag. Result {interrupted:?}, x = {}",current.x));
+    }
+    for _ in 0..30 {
+        if !down() && HELD.lock().unwrap().is_empty() {return Ok(());}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err("Button did not release.".into())
 }
 #[cfg(test)]
 mod tests {

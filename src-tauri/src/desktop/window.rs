@@ -620,6 +620,7 @@ mod tests {
             unsafe { GetCursorPos(&mut pt).unwrap() };
             pt
         };
+        input::interrupt_fixture_drag(&target,pid).unwrap();
         let before = cursor();
         for op in [WindowOp::Center, WindowOp::Minimize, WindowOp::Restore] {
             control(op, target.clone(), 100, &gate, id, true).unwrap();

@@ -46,6 +46,32 @@ type Hardware = {
   keys: boolean[];
   timings?: { stage: string; ms: number; ok: boolean }[];
 };
+// A partial is only a veto signal. It can never authorize an action.
+function spokenIntent(words: string) {
+  const text = words
+    .trim()
+    .toLowerCase()
+    .replace(/[.,!?]+$/g, "")
+    .replace(
+      /^(?:(?:hey defri|defri|can you|could you|please|just)[ ,]+)+/,
+      "",
+    );
+  if (/^(?:do not|don't|don’t|dont|never|stop|cancel|no|instead)\b/.test(text))
+    return "negative";
+  if (/^(?:open|launch|search|visit|start|go to)\b/.test(text)) return "launch";
+  if (/^(?:how|why|when|what|which|where|explain)\b/.test(text))
+    return "question";
+  return (
+    /^(minimi[sz]e|maximi[sz]e|restore|close|press|click|type|scroll|drag|hold|move|switch|snap)\b/
+      .exec(text)?.[1]
+      .replace("ise", "ize") ?? ""
+  );
+}
+function needsClarification(message: string) {
+  return /which (?:visible |one|control|command)|several controls|two different|readings disagree|different action|more than one search/i.test(
+    message,
+  );
+}
 // A WebView IPC promise can outlive a cancelled turn. The caller also checks
 // its generation after every await, before updating a caption or dispatching.
 async function within<T>(work: Promise<T>, ms: number): Promise<T> {
@@ -84,6 +110,7 @@ function timings(rows: Hardware["timings"] = []) {
     lost: "Microphone interrupted",
     retry: "Uncertain speech",
     startup: "Speech startup",
+    restart: "Worker restart",
     speech: "Final words",
     verification: "Second pass",
     plan: "Planning",
@@ -442,7 +469,16 @@ function App() {
   function error(message: unknown) {
     invalidate();
     stopLoop();
-    off();
+    // Keep the explicitly attached labels for a correction, without a
+    // running watcher, snapshot or renewed lifetime.
+    if (
+      needsClarification(String(message)) &&
+      selected.current &&
+      selected.current.expires > Date.now()
+    ) {
+      observe(false);
+      snapshot(false);
+    } else off();
     say(String(message));
     view("error");
   }
@@ -798,7 +834,7 @@ function App() {
         }).catch(() => {});
       }
       let partial = "";
-      let intentHint = "";
+      const hints = new Set<string>();
       const captureStart = performance.now();
       rec.current = record({
         hold,
@@ -841,12 +877,8 @@ function App() {
                     caption !== partial
                   ) {
                     if (!partial) sampleStage("caption", captionStart);
-                    if (
-                      /^(?:please )?(?:open|launch|search|visit|start)\b/i.test(
-                        caption,
-                      )
-                    )
-                      intentHint = "launch";
+                    const hint = spokenIntent(caption);
+                    if (hint) hints.add(hint);
                     partial = caption;
                     write(caption);
                   }
@@ -951,11 +983,11 @@ function App() {
             }
             if (!phrase.trim())
               throw Error("No final words arrived. Retry the request.");
+            const finalIntent = spokenIntent(phrase);
             if (
-              intentHint === "launch" &&
-              /^(?:please )?(?:minimi[sz]e|maximi[sz]e|restore|close|press|click|type|drag)\b/i.test(
-                phrase,
-              )
+              (finalIntent && [...hints].some((h) => h !== finalIntent)) ||
+              (hints.has("negative") && finalIntent !== "negative") ||
+              (hints.has("question") && finalIntent !== "question")
             ) {
               write(phrase);
               throw Error(
@@ -1591,7 +1623,7 @@ function App() {
     history: "Recent activity",
     review: "Review action",
     result: result?.title,
-    error: "Couldn’t finish",
+    error: needsClarification(status) ? "Please clarify" : "Couldn’t finish",
   }[
     screen as
       "type" | "window" | "commands" | "history" | "review" | "result" | "error"

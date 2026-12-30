@@ -261,6 +261,10 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(root: &Path) -> Result<Self> {
+        Self::start_checked(root,||Ok(()))
+    }
+    pub fn start_checked(root:&Path,check:impl Fn()->Result<()>) -> Result<Self> {
+        check()?;
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--speech-worker")
             .current_dir(root.join("english"))
@@ -289,7 +293,7 @@ impl Worker {
                     || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err() { break; }
             }
         }).map_err(|e| e.to_string())?;
-        worker.receive(Duration::from_secs(8), || Ok(()))?;
+        worker.receive(Duration::from_secs(8), check)?;
         Ok(worker)
     }
     fn receive(&mut self, budget: Duration, check: impl Fn() -> Result<()>) -> Result<String> {

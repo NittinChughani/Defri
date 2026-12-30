@@ -40,6 +40,11 @@ async function desktop(page: Page) {
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
             return "minimize the window";
+          if (cmd === "stream_audio" && data.id && (window as any).negated) {
+            return data.end
+              ? { text: "open calculator", retry: false }
+              : "do not open calculator";
+          }
           if (cmd === "stream_audio" && data.id && (window as any).disagree) {
             return data.end
               ? { text: "minimize the window", retry: false }
@@ -56,6 +61,8 @@ async function desktop(page: Page) {
             return "open instagram in brave";
           if (cmd === "transcribe") throw Error("Unnecessary full turn");
           if (cmd === "plan") {
+            if (data.prompt === "Click File")
+              throw "Several controls match. Which one did you mean?";
             if (data.prompt === "slow")
               await new Promise((r) => Object.assign(window, { finish: r }));
             if (data.guide)
@@ -621,4 +628,41 @@ test("microphone loss ends the turn without transcription or execution", async (
   expect(await count(page, "approve")).toBe(0);
   expect(await count(page, "plan")).toBe(0);
   expect(await count(page, "transcribe")).toBe(0);
+});
+
+test("a lost negation cannot turn into an instant launch", async ({ page }) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    (window as any).negated = true;
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(page.getByText("Please clarify", { exact: true })).toBeVisible();
+  expect(await count(page, "plan")).toBe(0);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("clarification keeps the original attachment and asks for a fresh review", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.getByRole("switch", { name: "Window access" }).click();
+  await keyboard(page);
+  await button(page, "Attach window").click();
+  await page.getByText("Document", { exact: true }).click();
+  await typeRequest(page, "Click File");
+  await expect(page.getByText("Please clarify", { exact: true })).toBeVisible();
+  await button(page, "Edit request").click();
+  const task = page.getByLabel("Task", { exact: true });
+  await expect(task).toHaveValue("Click File");
+  await task.fill("Click Back");
+  await button(page, "Submit task").click();
+  await expect(button(page, "Approve once")).toBeVisible();
+  const last = await page.evaluate(
+    () =>
+      (window as any).requests.filter((r: any) => r.cmd === "plan").at(-1).data,
+  );
+  expect(last.target).toMatchObject({ id: 2, pid: 3 });
+  expect(last.image).toBe(false);
+  expect(await count(page, "approve")).toBe(0);
 });

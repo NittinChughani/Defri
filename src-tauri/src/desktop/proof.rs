@@ -69,7 +69,7 @@ fn address(t:&Target,url:&str,gate:&Gate,id:u64)->Result<bool> {
     let (_apt,ui)=automation()?;
     let h=t.checked()?;
     let mut matches=0;
-    for (label,node) in scan(&ui,h,gate,id,true)? {
+    for (label,node) in scan_scope(&ui,h,gate,id,true,true)? {
         if !matches!(label.to_ascii_lowercase().as_str(),"address and search bar"|"address bar"|"search or enter address"|"search with google or enter address") {continue;}
         unsafe {
             let walker=ui.ControlViewWalker().map_err(|e|e.to_string())?;
@@ -81,13 +81,15 @@ fn address(t:&Target,url:&str,gate:&Gate,id:u64)->Result<bool> {
                 if parent.CurrentNativeWindowHandle().is_ok_and(|handle|handle==h) {chrome=true;break;}
                 ancestor=parent;
             }
-            if !chrome || !matches!(node.CurrentIsPassword(),Ok(BOOL(0))) { continue; }
+            if !chrome || !matches!(node.CurrentIsPassword(),Ok(BOOL(0))) ||
+                !matches!(node.CurrentIsOffscreen(),Ok(BOOL(0))) ||
+                !matches!(node.CurrentHasKeyboardFocus(),Ok(BOOL(0))) { continue; }
             let Ok(value)=node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|v|v.CurrentValue()) else {continue};
             if !destination_matches(&value.to_string(),url) {return Ok(false);}
             matches+=1;
         }
     }
-    Ok(matches==1 && t.checked()?==h)
+    Ok(matches==1 && t.checked()?==h && unsafe{GetForegroundWindow()}==h)
 }
 
 pub struct Outcome {pub status:Status,pub message:String,pub target:Option<Target>}

@@ -157,7 +157,7 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
         }
         if lock.is_none() {
             let start = std::time::Instant::now();
-            let worker = Worker::start(&root(&app)?);
+            let worker = Worker::start_checked(&root(&app)?,||id.map_or(Ok(()),|token|state.gate.check(token)));
             state.timings.lock().unwrap().record("startup", start.elapsed(), worker.is_ok());
             *lock = Some(worker?);
         }
@@ -249,14 +249,20 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
             let gate=&session.gate;
             let start=std::time::Instant::now();
             let mut lock=session.decoder.lock().unwrap();
-            let Some(worker)=lock.as_mut() else {return Ok(None)};
             let check=|| {
                 gate.check(id)?;
                 if start.elapsed().as_millis()>1500 {return Err("Replay expired.".into());}
                 Ok(())
             };
             check()?;
+            if lock.is_none() {
+                let worker=Worker::start_checked(&root(&owner)?,check);
+                session.timings.lock().unwrap().record("restart",start.elapsed(),worker.is_ok());
+                *lock=Some(worker?);
+            }
+            let Some(worker)=lock.as_mut() else {return Ok(None)};
             let bytes=STANDARD.decode(pcm).map_err(err)?;
+            if bytes.len()<6400 || bytes.len()%2!=0 {return Err("Incomplete speech.".into());}
             let replay=id | (1<<63);
             let result=(||->Result<Option<String>>{
                 for chunk in bytes.chunks(8192) {

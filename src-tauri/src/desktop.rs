@@ -122,6 +122,10 @@ fn controls(
 
 fn scan(ui: &IUIAutomation, h: HWND, gate: &Gate, id: u64, fields: bool)
     -> Result<Vec<(String, IUIAutomationElement)>> {
+    scan_scope(ui,h,gate,id,fields,false)
+}
+fn scan_scope(ui:&IUIAutomation,h:HWND,gate:&Gate,id:u64,fields:bool,chrome_only:bool)
+    -> Result<Vec<(String,IUIAutomationElement)>> {
     unsafe {
         let walker = ui.ControlViewWalker().map_err(|e| e.to_string())?;
         // One provider roundtrip per element, with live revalidation before use.
@@ -148,6 +152,11 @@ fn scan(ui: &IUIAutomation, h: HWND, gate: &Gate, id: u64, fields: bool)
                 }
             }
             if !matches!(node.CachedIsPassword(), Ok(BOOL(0))) {
+                continue;
+            }
+            // Address verification should not traverse a website's accessibility
+            // tree. Ignore the document subtree, even on a large or slow site.
+            if chrome_only && !node.CachedControlType().is_ok_and(|kind|kind!=UIA_DocumentControlTypeId) {
                 continue;
             }
             if depth < 20 {
@@ -224,6 +233,10 @@ fn search_control(t: &Target, action: &Action, proof: &[String], speed: u32, gat
         if matches!(action, Action::SearchField { submit: false }) {
             window::glide(h, point, speed, gate, id)?;
             verify(false)?;
+            let under=ui.ElementFromPoint(point).map_err(|_|"Search field is covered.")?;
+            if !ui.CompareElements(&node,&under).is_ok_and(|b|b.as_bool()) {
+                return Err("The pointer is over a different control.".into());
+            }
             input::click(h,point,gate,id)?;
             std::thread::sleep(Duration::from_millis(65));
             verify(true)?;
@@ -549,7 +562,7 @@ pub fn execute(
     gate.check(id)?;
     action.validate()?;
     match action {
-        Action::Input {gesture,..} => input::run(&target.ok_or("Choose a window.")?,&gesture,speed,gate,id),
+        Action::Input {gesture,..} => input::run(&target.ok_or("Choose a window.")?,&gesture,proof,speed,gate,id),
         Action::Answer { text } => Ok(text),
         Action::Switch { app } => {
             let t = target.ok_or("No target window.")?;

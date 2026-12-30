@@ -13,7 +13,7 @@ The baseline is Defri 0.6 at `3904da69f7f45b04485f8e309ccb82916cb2380d`. Run the
 
 [Baseline run](https://github.com/NittinChughani/Defri/actions/runs/52829326600) used the same app and tests as the pinned commit. There were 39 native tests and 19 interface tests. Final routing on the Windows runner took 9.2 ms for Calculator, 35.8 ms for minimize, 31.8 ms for Recycle Bin and 27.3 ms for the YouTube search. Secondary speech took 2,392 ms for Calculator and 2,326 ms for Instagram. These are different utterances and do not establish a warm-start speedup. They exclude microphone and endpoint latency.
 
-Use the Windows installation job log for current synthetic timings. The browser tests use fake media and a mocked bridge. The Windows job exercises the real bundled runtimes and an isolated editor. It must never write into an existing user document. A failed focus check, changed target, unsupported control or uncertain outcome stops dependent actions.
+Use the Windows installation job log for current synthetic timings. The browser tests use fake media and a mocked bridge. The Windows job exercises the real bundled runtimes and an isolated editor. On the hosted runner an additional drag test presses the left mouse button on a disposable window, interrupts a real glide, then checks that Windows and the internal input registry both report the button released. It must never write into an existing user document. A failed focus check, changed target, unsupported control or uncertain outcome stops dependent actions.
 
 ## Local microphone evaluation
 
