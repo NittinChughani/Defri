@@ -17,4 +17,7 @@ try {
     $voice.SetOutputToNull()
     $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "search.wav"), $format)
     $voice.Speak("Search YouTube in the search bar.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "youtube.wav"), $format)
+    $voice.Speak("Open YouTube.")
 } finally { $voice.Dispose() }

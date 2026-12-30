@@ -89,6 +89,19 @@ fn wave(pcm: &[u8]) -> Result<Vec<u8>> {
 // whisper-cli loads its model before reading the first WAV from stdin.
 // Hold at most one unused, audio-free process for a short burst of turns.
 // Once taken, its stdin and output belong exclusively to that turn.
+// Only stage codes, durations and success flags reach diagnostics.
+static STAGES:std::sync::Mutex<std::collections::VecDeque<Value>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+fn measure(stage:&'static str, start:std::time::Instant, ok:bool) {
+    let mut rows=STAGES.lock().unwrap();
+    if rows.len()>=32 {rows.pop_front();}
+    rows.push_back(json!({"stage":stage,"ms":start.elapsed().as_millis() as u64,"ok":ok}));
+}
+pub fn stages(clear:bool)->Vec<Value> {
+    let mut rows=STAGES.lock().unwrap();
+    if clear {rows.clear();}
+    rows.iter().cloned().collect()
+}
 struct Standby {
     child: Child,
     job: Job,
@@ -102,8 +115,11 @@ pub static REPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STANDBY: tokio::sync::Mutex<Option<Standby>> = tokio::sync::Mutex::const_new(None);
 
 fn recognizer(root: &Path, language: &str, short: bool) -> Result<Standby> {
+    #[cfg(windows)]
+    crate::packs::require(root,0)?;
     if !matches!(language, "en" | "ur" | "auto") { return Err("Invalid language.".into()); }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)).to_string();
+    let start=std::time::Instant::now();
     let child = command(&root.join("speech"), "whisper-cli.exe")
         .args([
             "-m",
@@ -130,8 +146,9 @@ fn recognizer(root: &Path, language: &str, short: bool) -> Result<Standby> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| "Speech files unavailable. Repair the Defri installation.")?;
+        .spawn();
+    measure("spawn",start,child.is_ok());
+    let child=child.map_err(|_| "Speech worker could not start. Repair the Defri installation.")?;
     let job = contain(&child)?;
     Ok(Standby {child, job, short, root: root.to_path_buf(), language: language.into(), since: std::time::Instant::now()})
 }
@@ -176,15 +193,18 @@ pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Resul
         }
         _ => recognizer(&root, &language, short)?,
     };
-    let output = timeout(budget, async move {
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(&wav).await?;
-        drop(input);
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| "Speech took too long. Retry or edit the words below.")?
-    .map_err(err)?;
+    let started=std::time::Instant::now();
+    let mut input=child.stdin.take().ok_or("Speech input pipe closed.")?;
+    let write=timeout(budget,input.write_all(&wav)).await;
+    measure("write",started,matches!(&write,Ok(Ok(_))));
+    write.map_err(|_|"Speech took too long while sending audio. Retry or edit the request.")?
+        .map_err(|_|"Speech worker closed while receiving audio.")?;
+    drop(input);
+    let decoding=std::time::Instant::now();
+    let output=timeout(budget.saturating_sub(started.elapsed()),child.wait_with_output()).await;
+    measure("decode",decoding,matches!(&output,Ok(Ok(r)) if r.status.success()));
+    let output=output.map_err(|_|"Speech took too long while recognizing words. Retry or edit the request.")?
+        .map_err(err)?;
     #[cfg(test)]
     eprintln!(
         "Recognizer output: {:?}",
@@ -236,6 +256,10 @@ struct Engine {
 static ENGINE: tokio::sync::Mutex<Option<Engine>> = tokio::sync::Mutex::const_new(None);
 
 async fn start(root: PathBuf, vision: bool) -> Result<Engine> {
+    #[cfg(windows)] {
+        crate::packs::require(&root,1)?;
+        if vision {crate::packs::require(&root,2)?;}
+    }
     let dir = root.join("vision");
     let port = TcpListener::bind("127.0.0.1:0")
         .map_err(err)?

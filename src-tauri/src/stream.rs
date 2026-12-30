@@ -420,6 +420,7 @@ mod tests {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use crate::route::{Request as Command, reconcile};
         for (i, (file, expected)) in [
+            ("youtube.wav", "open youtube"),
             ("recycle.wav", "open recycle bin"),
             ("search.wav", "search you tube in the search bar"),
         ].iter().enumerate() {

@@ -294,7 +294,9 @@ pub fn observe(
     };
     gate.check(id)?;
     t.checked()?;
+    let original=input::frame(t)?;
     let pixels = if image { Some(capture(h, area)?) } else { None };
+    if input::frame(t)?!=original {return Err("Window moved during capture. Try again.".into());}
     t.checked()?;
     gate.check(id)?;
     if let Some(data) = pixels.as_ref() {
@@ -368,7 +370,9 @@ fn capture(h: HWND, area: Area) -> Result<Vec<u8>> {
     if w < 1 || hgt < 1 {
         return Err("Selected region is empty.".into());
     }
-    let step = ((w.max(hgt) + 1439) / 1440) as usize;
+    // An explicitly selected crop gets a fresh, higher-detail pass.
+    let limit=if area==Area::Whole {1440}else{2880};
+    let step = ((w.max(hgt) + limit-1) / limit) as usize;
     let mut rgb = Vec::new();
     for row in bytes
         .chunks_exact(stride)

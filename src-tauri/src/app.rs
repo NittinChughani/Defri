@@ -74,7 +74,11 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     };
     // Decoder resets on the next turn ID. Never block the UI on a pipe.
     if let Some(inference) = task.take() {
-        inference.abort();
+        if !inference.is_finished() {
+            let start=std::time::Instant::now();
+            inference.abort();
+            state.timings.lock().unwrap().record("cancel",start.elapsed(),true);
+        }
     }
     state.pending.lock().unwrap().take();
     id
@@ -189,8 +193,16 @@ async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool)
     .map_err(err)?
 }
 #[tauri::command]
-fn pack_status(app: AppHandle) -> Result<[bool; 3]> {
-    Ok(packs::installed(&root(&app)?))
+async fn pack_status(app: AppHandle) -> Result<[bool; 3]> {
+    let path=root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || packs::installed(&path)).await.map_err(err)
+}
+async fn ready(app:&AppHandle,index:usize)->Result<()> {
+    let path=root(app)?;
+    let start=std::time::Instant::now();
+    let result=tauri::async_runtime::spawn_blocking(move||packs::require(&path,index)).await.map_err(err)?;
+    app.state::<Session>().timings.lock().unwrap().record("integrity",start.elapsed(),result.is_ok());
+    result
 }
 #[tauri::command]
 fn cancel_pack(state: State<Session>) {
@@ -215,17 +227,55 @@ async fn install_pack(app: AppHandle, index: usize) -> Result<()> {
 #[tauri::command]
 async fn prepare_speech(app: AppHandle, id: u64, language: String) -> Result<()> {
     app.state::<Session>().gate.check(id)?;
-    if !pack_status(app.clone())?[0] { return Ok(()); }
+    ready(&app,0).await?;
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     if sys.available_memory() < 1536 * 1024 * 1024 { return Ok(()); }
+    app.state::<Session>().gate.check(id)?;
     model::prepare(root(&app)?, language).await
 }
 #[tauri::command]
 async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<String> {
-    if !pack_status(app.clone())?[0] {
-        return Err("Add multilingual speech in Settings → Downloads, or select English.".into());
+    if audio.len()>1280000 {return Err("Recording too long.".into());}
+    // A blocked WebView or a slow first startup can leave the decoder
+    // healthy but missing blocks. Replay from sample zero on a distinct
+    // turn, only for short English turns with no final reading.
+    if language=="en" && first.is_none() && audio.len()<=256000 {
+        let owner=app.clone();
+        let pcm=audio.clone();
+        let attempt=tauri::async_runtime::spawn_blocking(move||->Result<Option<String>>{
+            use base64::{engine::general_purpose::STANDARD,Engine};
+            let session=owner.state::<Session>();
+            let gate=&session.gate;
+            let start=std::time::Instant::now();
+            let mut lock=session.decoder.lock().unwrap();
+            let Some(worker)=lock.as_mut() else {return Ok(None)};
+            let check=|| {
+                gate.check(id)?;
+                if start.elapsed().as_millis()>1500 {return Err("Replay expired.".into());}
+                Ok(())
+            };
+            check()?;
+            let bytes=STANDARD.decode(pcm).map_err(err)?;
+            let replay=id | (1<<63);
+            let result=(||->Result<Option<String>>{
+                for chunk in bytes.chunks(8192) {
+                    worker.push_checked(replay,STANDARD.encode(chunk),false,check)?;
+                }
+                let text=worker.push_checked(replay,String::new(),true,check)?;
+                let request=crate::route::Request::new(&text);
+                Ok((!request.needs_second_pass(worker.uncertain) && matches!(request.direct(),Ok(Some(_)))).then_some(text))
+            })();
+            if result.is_err() {lock.take();}
+            session.timings.lock().unwrap().record("replay",start.elapsed(),matches!(&result,Ok(Some(_))));
+            result
+        });
+        if let Ok(Ok(Ok(Some(text))))=tokio::time::timeout(std::time::Duration::from_millis(1550),attempt).await {
+            app.state::<Session>().gate.check(id)?;
+            return Ok(text);
+        }
     }
+    ready(&app,0).await?;
     let state = app.state::<Session>();
     let task = {
         let mut current = state.inference.lock().unwrap();
@@ -242,7 +292,11 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
         Some(original) => crate::route::reconcile(&original, &text),
         None => Ok(text),
     });
-    state.gate.check(id)?;
+    {
+        let mut current=state.inference.lock().unwrap();
+        state.gate.check(id)?;
+        current.take();
+    }
     state.timings.lock().unwrap().record("verification", started.elapsed(), result.is_ok());
     result
 }
@@ -256,6 +310,8 @@ async fn reticle(app: AppHandle, id: u64, target: Target, label: String) -> Resu
     let state = app.state::<Session>();
     state.gate.check(id)?;
     let handle = app.clone();
+    let source=target.clone();
+    let text=label.clone();
     let r = tauri::async_runtime::spawn_blocking(move || {
         desktop::locate(&target, &label, &handle.state::<Session>().gate, id)
     })
@@ -281,37 +337,62 @@ async fn reticle(app: AppHandle, id: u64, target: Target, label: String) -> Resu
         .map_err(err)?
     };
     highlight.set_ignore_cursor_events(true).map_err(err)?;
-    highlight
-        .set_size(tauri::PhysicalSize::new(
-            (r.right - r.left + 18) as u32,
-            (r.bottom - r.top + 18) as u32,
-        ))
-        .map_err(err)?;
-    highlight
-        .set_position(tauri::PhysicalPosition::new(r.left - 9, r.top - 9))
-        .map_err(err)?;
+    let mid=r.left.midpoint(r.right);
+    let monitor=highlight.monitor_from_point(mid as f64,r.top.midpoint(r.bottom) as f64)
+        .map_err(err)?.ok_or("Display unavailable.")?;
+    let area=monitor.work_area();
+    let scale=monitor.scale_factor();
+    let width=(r.right-r.left+18).max((204.*scale) as i32).min(area.size.width as i32);
+    let pad=(42.*scale) as i32;
+    let left=(mid-width/2).clamp(area.position.x,area.position.x+area.size.width as i32-width);
+    let top=(r.top-if r.top-area.position.y>pad {pad}else{8}).max(area.position.y);
+    let bottom=(r.bottom+if r.top-top<pad{pad}else{9}).min(area.position.y+area.size.height as i32);
+    if left>r.left || left+width<r.right || top>r.top || bottom<r.bottom {return Err("Control crosses a display boundary.".into());}
+    highlight.set_size(tauri::PhysicalSize::new(width as u32,(bottom-top) as u32)).map_err(err)?;
+    highlight.set_position(tauri::PhysicalPosition::new(left,top)).map_err(err)?;
+    let mark=json!({"name":text,"insets":[r.left-left,r.top-top,left+width-r.right,bottom-r.bottom]});
+    let draw=format!("window.defriMark={mark};window.dispatchEvent(new Event('mark'))");
+    highlight.eval(&draw).map_err(err)?;
     state.gate.check(id)?;
     highlight.show().map_err(err)?;
     *state.overlay.lock().unwrap() = Some(highlight.clone());
     let owner = app.clone();
     tauri::async_runtime::spawn(async move {
-        for _ in 0..45 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if owner.state::<Session>().gate.check(id).is_err() {
-                return;
+        let since=std::time::Instant::now();
+        let mut count=0;
+        while since.elapsed().as_millis()<4500 {
+            tokio::time::sleep(std::time::Duration::from_millis(175)).await;
+            let session=owner.state::<Session>();
+            if session.gate.check(id).is_err(){return;}
+            if count==0 {let _=highlight.eval(&draw);}
+            count+=1;
+            if count%3==1 {
+                let app=owner.clone();
+                let t=source.clone();
+                let name=text.clone();
+                let observed=tauri::async_runtime::spawn_blocking(move||desktop::locate(&t,&name,&app.state::<Session>().gate,id)).await;
+                if !matches!(observed,Ok(Ok(rect)) if rect==r){break;}
             }
         }
+        if owner.state::<Session>().gate.check(id).is_err(){return;}
         let _ = highlight.hide();
     });
     Ok("Highlighted the control for a few seconds.".into())
 }
 #[tauri::command]
-async fn hardware(state: State<'_, Session>) -> Result<Value> {
+async fn hardware(state: State<'_, Session>, clear:Option<bool>) -> Result<Value> {
+    let clear=clear.unwrap_or(false);
+    let mut samples=model::stages(clear);
+    {
+        let mut data=state.timings.lock().unwrap();
+        if clear {data.0.clear();}
+        samples.extend(data.0.iter().cloned());
+    }
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.refresh_cpu_all();
     Ok(
-        json!({"timings":state.timings.lock().unwrap().0,"ram":sys.total_memory(),"available":sys.available_memory(),"cpu":sys.cpus().first().map(|c|c.brand()),"threads":sys.cpus().len(),"keys":*state.keys.lock().unwrap()}),
+        json!({"timings":samples,"ram":sys.total_memory(),"available":sys.available_memory(),"cpu":sys.cpus().first().map(|c|c.brand()),"threads":sys.cpus().len(),"keys":*state.keys.lock().unwrap()}),
     )
 }
 #[tauri::command]
@@ -373,7 +454,7 @@ async fn plan(
         action.validate()?;
         if !request.advisory()
             && (!image || area == desktop::Area::Whole)
-            && pack_status(app.clone())?[1]
+            && ready(&app,1).await.is_ok()
         {
             let handle = app.clone();
             let (labels, _) = tauri::async_runtime::spawn_blocking(move || {
@@ -413,15 +494,9 @@ async fn plan(
     let steps = if let Some(steps) = direct.filter(|_| !guide) {
         steps
     } else {
-        let installed = pack_status(app.clone())?;
-        if !installed[1] {
-            return Err("The local model is missing. Install the full version of Defri.".into());
-        }
-        if image && !installed[2] {
-            return Err(
-                "Vision is missing. Repair the installation or turn off the snapshot.".into(),
-            );
-        }
+        ready(&app,1).await?;
+        if image {ready(&app,2).await?;}
+        session.gate.check(id)?;
         // Content is read only from a window attached by the user. Prefer
         // accessibility and never send OCR text as a clickable control.
         let (labels, pixels) = if binding.is_some() {
@@ -812,7 +887,8 @@ pub fn run() {
             *app.state::<Session>().keys.lock().unwrap() = [toggle, halt];
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let dispatch=tauri::generate_handler![
             begin,
             stop,
             position,
@@ -829,7 +905,12 @@ pub fn run() {
             install_pack,
             cancel_pack,
             quit
-        ])
+            ];
+            move |request:tauri::ipc::Invoke<tauri::Wry>| {
+                if request.message.webview().label()!="main" {return false;}
+                dispatch(request)
+            }
+        })
         .run(tauri::generate_context!())
         .expect("Could not start Defri");
 }

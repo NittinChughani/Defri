@@ -68,6 +68,21 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T> {
 
 function timings(rows: Hardware["timings"] = []) {
   const names: Record<string, string> = {
+    capture: "Microphone",
+    drain: "Queue drain",
+    queue: "Queue full",
+    caption: "Live caption",
+    finish: "Final response",
+    recovery: "Recovery request",
+    cancel: "Cancellation",
+    replay: "English replay",
+    spawn: "Speech process",
+    integrity: "Model verification",
+    write: "Audio transfer",
+    decode: "Recognition output",
+    deadline: "Interface timeout",
+    lost: "Microphone interrupted",
+    retry: "Uncertain speech",
     startup: "Speech startup",
     speech: "Final words",
     verification: "Second pass",
@@ -275,6 +290,29 @@ function App() {
       setDownload(-1);
     }
   }
+  const samples = useRef<NonNullable<Hardware["timings"]>>([]);
+  const stopped = useRef(Promise.resolve());
+  function sampleStage(stage: string, start: number, ok = true) {
+    samples.current = [
+      ...samples.current,
+      { stage, ms: Math.round(performance.now() - start), ok },
+    ].slice(-32);
+  }
+  function halt() {
+    if (!native) return;
+    const start = performance.now();
+    stopped.current = invoke("stop")
+      .then(() => sampleStage("cancel", start))
+      .catch(() => sampleStage("cancel", start, false));
+  }
+  async function beginTurn(generation: number) {
+    await within(stopped.current, 2400);
+    if (generation !== seq.current) throw Error("Stopped");
+    return within(
+      invoke<number>("begin", { window: prefs.window && !prefs.guide }),
+      3000,
+    );
+  }
   const checkpoint = useRef<Checkpoint | null>(null);
   const [jobs, setJobs] = useState<{ prompt: string; note: string }[]>([]);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -356,7 +394,7 @@ function App() {
     up = useRef(() => {}),
     panic = useRef(() => {});
   useEffect(() => {
-    if (native && screen === "idle") void invoke("stop").catch(() => {});
+    if (native && screen === "idle") halt();
   }, [screen]);
   function stopLoop() {
     repeat(false);
@@ -372,6 +410,7 @@ function App() {
   function invalidate() {
     seq.current++;
     checkpoint.current = null;
+    id.current = 0;
     rec.current?.cancel();
     rec.current = null;
     keys.current = false;
@@ -379,7 +418,7 @@ function App() {
     propose(undefined);
     say("");
     warn("");
-    if (native) void invoke("stop").catch(() => {});
+    halt();
   }
   function cancel() {
     invalidate();
@@ -603,12 +642,7 @@ function App() {
     say(prefs.guide ? "Looking for an answer" : "Working on it");
     view("waiting");
     try {
-      const token =
-        expected === undefined
-          ? await invoke<number>("begin", {
-              window: prefs.window && !prefs.guide,
-            })
-          : id.current;
+      const token = expected === undefined ? await beginTurn(now) : id.current;
       if (now !== seq.current) return;
       id.current = token;
       // A hands-free callback can outlive the original attachment.
@@ -654,10 +688,10 @@ function App() {
           return;
         }
         history((h) =>
-          [{ title: detail, detail: value, time: Date.now() }, ...h].slice(
-            0,
-            25,
-          ),
+          [
+            { title: detail, detail: titles[action.kind], time: Date.now() },
+            ...h,
+          ].slice(0, 25),
         );
         if (!watch || action.op === "minimize") off();
         say(detail);
@@ -738,9 +772,7 @@ function App() {
     const streaming = prefs.language === "en";
     let streamFailed = false;
     try {
-      const token = await invoke<number>("begin", {
-        window: prefs.window && !prefs.guide,
-      });
+      const token = await beginTurn(now);
       if (now !== seq.current) return;
       id.current = token;
       if (hold && !keys.current) {
@@ -754,6 +786,8 @@ function App() {
         }).catch(() => {});
       }
       let partial = "";
+      let intentHint = "";
+      const captureStart = performance.now();
       rec.current = record({
         hold,
         device: prefs.device,
@@ -769,14 +803,17 @@ function App() {
               // Cap the stream backlog at ~1.5 seconds. The full PCM buffer
               // remains intact for exactly one local recovery attempt.
               if (queued >= 12) {
+                sampleStage("queue", captureStart, false);
                 streamFailed = true;
-                if (!packs[0]) error("Speech fell behind. Please try again.");
+                if (packs[0] === false)
+                  error("Speech fell behind. Please try again.");
                 return;
               }
               queued++;
               pending = pending
                 .then(async () => {
                   if (now !== seq.current || streamFailed) return;
+                  const captionStart = performance.now();
                   const caption = await within(
                     invoke<string>("stream_audio", {
                       id: token,
@@ -791,13 +828,21 @@ function App() {
                     caption &&
                     caption !== partial
                   ) {
+                    if (!partial) sampleStage("caption", captionStart);
+                    if (
+                      /^(?:please )?(?:open|launch|search|visit|start)/i.test(
+                        caption,
+                      )
+                    )
+                      intentHint = "launch";
                     partial = caption;
                     write(caption);
                   }
                 })
                 .catch((e) => {
                   if (now !== seq.current) return;
-                  if (packs[0]) streamFailed = true;
+                  sampleStage("caption", captureStart, false);
+                  if (packs[0] !== false) streamFailed = true;
                   else error(e);
                 })
                 .finally(() => {
@@ -809,14 +854,18 @@ function App() {
           if (now !== seq.current) return;
           rec.current = null;
           keys.current = false;
+          sampleStage("capture", captureStart);
+          const finishStart = performance.now();
           say(streaming ? "Finishing speech" : "Recognizing speech");
           view("waiting");
           try {
             if (streaming && !streamFailed) {
               try {
                 await within(pending, 1800);
+                sampleStage("drain", finishStart);
               } catch (e) {
-                if (!packs[0]) throw e;
+                sampleStage("drain", finishStart, false);
+                if (packs[0] === false) throw e;
                 streamFailed = true;
               }
             }
@@ -834,18 +883,24 @@ function App() {
                   2400,
                 );
                 if (now !== seq.current) return;
+                sampleStage("finish", finishStart);
                 phrase = final.text;
-                if (final.retry && !packs[0]) {
+                if (final.retry && packs[0] === false) {
                   write(phrase);
                   throw Error(
                     "Check the words or add multilingual speech in Settings → Downloads.",
                   );
                 }
                 retry = final.retry;
-                if (retry) write(phrase);
+                if (retry) {
+                  write(phrase);
+                  sampleStage("retry", finishStart);
+                }
               } catch (e) {
                 // A silent turn is not a signal to guess with another model.
-                if (!packs[0] || String(e).includes("didn’t catch")) throw e;
+                sampleStage("finish", finishStart, false);
+                if (packs[0] === false || String(e).includes("didn’t catch"))
+                  throw e;
                 streamFailed = true;
               }
             }
@@ -863,6 +918,7 @@ function App() {
                 15,
                 Math.ceil((pcm.length * 0.75) / 32000),
               );
+              const recoveryStart = performance.now();
               phrase = await within(
                 invoke<string>("transcribe", {
                   id: token,
@@ -870,8 +926,9 @@ function App() {
                   first: retry ? phrase : null,
                   language: prefs.language,
                 }),
-                8000 + seconds * 1000,
+                8000 + seconds * 1000 + (streamFailed ? 1550 : 0),
               );
+              sampleStage("recovery", recoveryStart);
             }
             if (now !== seq.current) return;
             if (
@@ -880,13 +937,38 @@ function App() {
               cancel();
               return;
             }
+            if (!phrase.trim())
+              throw Error("No final words arrived. Retry the request.");
+            if (
+              intentHint === "launch" &&
+              /^(?:please )?(?:minimi[sz]e|maximi[sz]e|restore|close|press|click|type|drag)/i.test(
+                phrase,
+              )
+            ) {
+              write(phrase);
+              throw Error(
+                "I heard a different action at the end. Which command did you mean?",
+              );
+            }
             await submit(phrase, now, streamFailed);
           } catch (e) {
-            if (now === seq.current) error(e);
+            if (now === seq.current) {
+              sampleStage(
+                String(e).includes("edit your request.")
+                  ? "deadline"
+                  : "recovery",
+                finishStart,
+                false,
+              );
+              error(e);
+            }
           }
         },
         error: (message) => {
-          if (now === seq.current) error(message);
+          if (now === seq.current) {
+            sampleStage("lost", captureStart, false);
+            error(message);
+          }
         },
       });
     } catch (e) {
@@ -1161,6 +1243,13 @@ function App() {
             </section>
             <details>
               <summary>Microphone options</summary>
+              <p className="caption">
+                {!packs.length
+                  ? "Verifying local models…"
+                  : packs[0]
+                    ? "Multilingual speech verified"
+                    : "Multilingual speech missing or damaged. Check Downloads."}
+              </p>
               <section>
                 {row(
                   "Input device",
@@ -1272,9 +1361,9 @@ function App() {
                         ? "Verifying…"
                         : progress + "% downloaded"
                       : [
-                          "Urdu and automatic detection · 181 MiB",
-                          "Local answers · 508 MiB",
-                          "Images · 196 MiB · Needs Guidance",
+                          "181 MiB · ggerganov · MIT",
+                          "508 MiB · Unsloth · Apache 2.0",
+                          "196 MiB · Unsloth · Apache 2.0",
                         ][i],
                     packs[i] ? (
                       <Check />
@@ -1365,13 +1454,23 @@ function App() {
             <details>
               <summary>Local performance</summary>
               <p className="caption">
-                Last 64 measurements in memory. No audio or command text.
+                Defri 0.7 · {prefs.language} ·{" "}
+                {prefs.processed ? "Processed" : "Raw"} ·{" "}
+                {devices.find((d) => d.deviceId === prefs.device)?.label ||
+                  "Windows default"}
+                . Timings stay in memory without audio or command text.
               </p>
-              {hw?.timings?.length ? (
-                timings(hw.timings)
-              ) : (
-                <p className="caption">No measurements yet.</p>
-              )}
+              {timings([...(hw?.timings || []), ...samples.current])}
+              <button
+                onClick={() => {
+                  samples.current = [];
+                  void invoke<Hardware>("hardware", { clear: true })
+                    .then(hardware)
+                    .catch(() => {});
+                }}
+              >
+                Clear measurements
+              </button>
             </details>
           </>
         )}

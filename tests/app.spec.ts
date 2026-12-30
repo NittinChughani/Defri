@@ -40,6 +40,11 @@ async function desktop(page: Page) {
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
             return "minimize the window";
+          if (cmd === "stream_audio" && data.id && (window as any).disagree) {
+            return data.end
+              ? { text: "minimize the window", retry: false }
+              : "open you tube";
+          }
           if (cmd === "stream_audio") {
             const retry = !!(window as any).unclear;
             const text = retry
@@ -524,4 +529,96 @@ test("stopping during final recognition invalidates the result", async ({
   await expect(button(page, "Talk to Defri")).toBeVisible();
   expect(await count(page, "plan")).toBe(0);
   expect(await count(page, "approve")).toBe(0);
+});
+
+test("conflicting launch and final captions cannot move a window", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    (window as any).disagree = true;
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(page.getByRole("alert")).toContainText("different action");
+  expect(await count(page, "plan")).toBe(0);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("preview never dispatches even an instant plan", async ({ page }) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Settings").click();
+  await button(page, "Access").click();
+  await page.getByText("Individual permissions").click();
+  await page.getByRole("switch", { name: "Preview only" }).click();
+  await button(page, "Done").click();
+  await typeRequest(page, "open calculator");
+  await expect(page.locator(".detail")).toContainText("Preview only");
+  await expect(button(page, "Approve once")).toHaveCount(0);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("queued literal text survives editing, composition and Shift+Enter", async ({
+  page,
+}) => {
+  await desktop(page);
+  await keyboard(page);
+  await button(page, "Keyboard").click();
+  const field = page.getByLabel("Task", { exact: true });
+  await field.fill("type example");
+  await field.press("Shift+Enter");
+  await field.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  expect(await count(page, "plan")).toBe(0);
+  const phrase = "Open Notepad and type   Hello 😊\nسلام  ";
+  await field.fill(phrase);
+  await button(page, "Queue task").click();
+  expect(await count(page, "plan")).toBe(0);
+  await page.getByText("Queued", { exact: true }).first().click();
+  await expect(field).toHaveValue(phrase);
+  await button(page, "Submit task").click();
+  await expect.poll(() => count(page, "plan")).toBe(1);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).requests.find((r: any) => r.cmd === "plan").data.prompt,
+    ),
+  ).toBe(phrase);
+});
+test("pause invalidates a pending response and resume goes back to editing", async ({
+  page,
+}) => {
+  await desktop(page);
+  await keyboard(page);
+  await typeRequest(page, "slow");
+  await page.waitForFunction(() => !!(window as any).finish);
+  await button(page, "Pause task").click();
+  await page.evaluate(() => (window as any).finish());
+  await button(page, "Assistant menu").click();
+  await button(page, "Recent activity").click();
+  await page
+    .getByText(/Paused · Check prior/)
+    .first()
+    .click();
+  await expect(page.getByLabel("Task", { exact: true })).toHaveValue("slow");
+  expect(await count(page, "approve")).toBe(0);
+});
+test("microphone loss ends the turn without transcription or execution", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await page.waitForFunction(
+    () => !!(window as any).streams[1]?.getAudioTracks()[0].onended,
+  );
+  await page.evaluate(() =>
+    (window as any).streams[1]
+      .getAudioTracks()[0]
+      .dispatchEvent(new Event("ended")),
+  );
+  await expect(page.getByRole("alert")).toContainText("disconnected");
+  expect(await count(page, "approve")).toBe(0);
+  expect(await count(page, "plan")).toBe(0);
+  expect(await count(page, "transcribe")).toBe(0);
 });

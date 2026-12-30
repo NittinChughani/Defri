@@ -1,31 +1,90 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
+    <meta charset="utf-8" />
     <style>
-      body {
-        margin: 4px;
-        border: 3px solid #8de6ff;
-        border-radius: 12px;
-        box-shadow:
-          0 0 0 2px #3678f5,
-          0 0 18px #269cff80 inset;
-        height: calc(100vh - 14px);
-        animation: breathe 1.25s ease-in-out infinite alternate;
+      * {
+        box-sizing: border-box;
+        pointer-events: none;
       }
-      @keyframes breathe {
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: transparent;
+      }
+      #mark {
+        position: absolute;
+        inset: var(--top) var(--right) var(--bottom) var(--left);
+        border: 2px solid #a7efff;
+        border-radius: 10px;
+        box-shadow:
+          0 0 0 2px #2458c2,
+          0 0 10px #2773f566;
+        animation: appear 0.19s ease-out;
+      }
+      #label {
+        position: absolute;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #fff;
+        background: #111b33;
+        border: 1px solid #91cbff;
+        border-radius: 12px;
+        font: 600 13px/20px system-ui;
+        padding: 3px 10px;
+        left: 50%;
+        transform: translateX(-50%);
+      }
+      svg {
+        width: 100%;
+        position: absolute;
+        left: 0;
+        bottom: -6px;
+        height: 10px;
+        overflow: visible;
+      }
+      path {
+        stroke: #79e4ff;
+        stroke-width: 3;
+        fill: none;
+        stroke-linecap: round;
+        stroke-dasharray: 1;
+        animation: ink 0.45s ease-out;
+      }
+      @keyframes ink {
+        from {
+          stroke-dashoffset: 1;
+        }
         to {
-          border-color: white;
-          box-shadow:
-            0 0 0 3px #216dff,
-            0 0 8px #518ffc80 inset;
+          stroke-dashoffset: 0;
+        }
+      }
+      @keyframes appear {
+        from {
+          opacity: 0;
+          transform: scale(0.96);
+        }
+        to {
+          opacity: 1;
+          transform: scale(1);
         }
       }
       @media (prefers-reduced-motion: reduce) {
-        body {
-          animation: none;
+        * {
+          animation: none !important;
         }
       }
     </style>
   </head>
-  <body></body>
+  <body>
+    <div id="mark">
+      <svg viewBox="0 0 200 10" preserveAspectRatio="none">
+        <path pathLength="1" d="M1 6 Q94 1 199 5" />
+      </svg>
+    </div>
+    <div id="label" dir="auto"></div>
+    <script src="highlight.js"></script>
+  </body>
 </html>
