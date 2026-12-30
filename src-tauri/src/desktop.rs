@@ -790,6 +790,8 @@ fn normalized(s: &str) -> String {
 }
 
 #[cfg(test)]
+static DESKTOP_TEST:std::sync::Mutex<()>=std::sync::Mutex::new(());
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -809,7 +811,45 @@ mod tests {
         }
     }
     #[test]
+    fn disposable_editor_receives_only_reviewed_unicode() {
+        if std::env::var_os("DEFRI_TEST_WAV").is_none() || std::env::var_os("GITHUB_ACTIONS").is_none() {return;}
+        let _desktop=DESKTOP_TEST.lock().unwrap_or_else(|e|e.into_inner());
+        // Only the newly spawned process is eligible. Never use an existing
+        // document, another foreground app or a fallback from the window list.
+        let mut editor=system("notepad.exe").unwrap().spawn().unwrap();
+        let pid=editor.id();
+        let check=(||->Result<String>{
+            let t=(0..100).find_map(|_|{
+                std::thread::sleep(Duration::from_millis(50));
+                list().into_iter().find(|t|t.pid==pid && t.app=="Notepad")
+            }).ok_or("Disposable Notepad did not open in its own process.")?;
+            let gate=Gate::default();
+            let id=gate.start();
+            let literal="Line one 😊\nسلام. Do not submit.\n".repeat(32);
+            let steps=crate::route::Request::new(&format!("Open Notepad and type {literal}")).direct()?.unwrap();
+            let mut task=crate::controller::Task::new(id,Default::default());
+            task.authorize(&gate,0,Default::default())?;
+            let observed=proof::verify(&steps[0],None,"Editor launched".into(),true,&gate,id)?;
+            if observed.target.as_ref()!=Some(&t){return Err("Unexpected editor target.".into());}
+            let evidence=proof::evidence(&steps[1],Some(&t),&gate,id)?;
+            task.advance(observed.status,evidence.clone())?;
+            task.authorize(&gate,1,evidence)?;
+            let start=std::time::Instant::now();
+            let message=execute(&task.evidence,64,false,steps[1].clone(),Some(t.clone()),None,100,&gate,id)?;
+            if !message.starts_with("Verified") {return Err("No readback.".into());}
+            let elapsed=start.elapsed().as_millis();
+            gate.start();
+            assert!(execute(&task.evidence,64,false,steps[1].clone(),Some(t),None,100,&gate,id).is_err());
+            Ok(format!("Verified {} characters in a disposable Notepad window in {elapsed} ms",literal.chars().count()))
+        })();
+        let _=editor.kill();
+        let _=editor.wait();
+        let path=std::path::PathBuf::from(std::env::var_os("DEFRI_TEST_WAV").unwrap());
+        std::fs::write(path.with_extension("editor.txt"),check.unwrap()).unwrap();
+    }
+    #[test]
     fn captures_only_a_test_window() {
+        let _desktop=DESKTOP_TEST.lock().unwrap_or_else(|e|e.into_inner());
         use windows::core::w;
         // Standard Windows control in this process, with no access to other windows.
         unsafe {

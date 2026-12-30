@@ -583,6 +583,7 @@ mod tests {
     }
     #[test]
     fn native_window_round_trip() {
+        let _desktop=DESKTOP_TEST.lock().unwrap_or_else(|e|e.into_inner());
         if std::env::var_os("DEFRI_TEST_WAV").is_none() {
             return;
         }

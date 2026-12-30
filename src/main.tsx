@@ -313,6 +313,7 @@ function App() {
       3000,
     );
   }
+  const unverified = useRef(false);
   const checkpoint = useRef<Checkpoint | null>(null);
   const [jobs, setJobs] = useState<{ prompt: string; note: string }[]>([]);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -339,7 +340,7 @@ function App() {
     );
     cancel();
   }
-  function uncertain(result: Outcome) {
+  function uncertain(result: Outcome, instant = false) {
     stopLoop();
     off();
     write("");
@@ -349,6 +350,16 @@ function App() {
       time: Date.now(),
     };
     history((list) => [item, ...list].slice(0, 25));
+    if (instant) {
+      unverified.current = true;
+      const now = seq.current;
+      say(result.detail);
+      view("receipt");
+      window.setTimeout(() => {
+        if (seq.current === now) view("idle");
+      }, 2900);
+      return;
+    }
     display(item);
     view("result");
   }
@@ -409,6 +420,7 @@ function App() {
   }
   function invalidate() {
     seq.current++;
+    unverified.current = false;
     checkpoint.current = null;
     id.current = 0;
     rec.current?.cancel();
@@ -680,7 +692,7 @@ function App() {
         });
         if (now !== seq.current) return;
         if (typeof detail !== "string") {
-          uncertain(detail);
+          uncertain(detail, true);
           return;
         }
         if (action.kind === "inspect" || action.kind === "focus") {
@@ -830,7 +842,7 @@ function App() {
                   ) {
                     if (!partial) sampleStage("caption", captionStart);
                     if (
-                      /^(?:please )?(?:open|launch|search|visit|start)/i.test(
+                      /^(?:please )?(?:open|launch|search|visit|start)\b/i.test(
                         caption,
                       )
                     )
@@ -941,7 +953,7 @@ function App() {
               throw Error("No final words arrived. Retry the request.");
             if (
               intentHint === "launch" &&
-              /^(?:please )?(?:minimi[sz]e|maximi[sz]e|restore|close|press|click|type|drag)/i.test(
+              /^(?:please )?(?:minimi[sz]e|maximi[sz]e|restore|close|press|click|type|drag)\b/i.test(
                 phrase,
               )
             ) {
@@ -1534,8 +1546,8 @@ function App() {
   const listening =
     screen === "receipt" ? (
       <div className="receipt" role="status">
-        <Check />
-        <b>{status}</b>
+        {unverified.current ? <Eye /> : <Check />}
+        <b title={status}>{status}</b>
       </div>
     ) : (
       <div className="listening">
@@ -1674,7 +1686,7 @@ function App() {
                     }}
                   >
                     <div>
-                      {job.note}
+                      <span>{job.note}</span>
                       <small>{job.prompt.slice(0, 65)}</small>
                     </div>
                     <ChevronRight />

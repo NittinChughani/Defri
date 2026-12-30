@@ -36,15 +36,7 @@ pub fn require(root:&Path,index:usize)->Result<()> {
     if slot.as_ref().is_some_and(|(verified,_)|verified==&path) {return Ok(());}
     let file=verified_file(&path,p,&AtomicBool::new(false))?;
     *slot=Some((path,file));
-    Ok(input)
-}
-fn verify(path:&Path,pack:&Pack,stop:&AtomicBool)->Result<()> {
-    verified_file(path,pack,stop).map(drop)
-}
-fn publish(temp:&Path,path:&Path,pack:&Pack,stop:&AtomicBool)->Result<()> {
-    verify(temp,pack,stop)?;
-    if stop.load(Ordering::Acquire) {return Err("Download cancelled.".into());}
-    fs::rename(temp,path).map_err(|e|e.to_string())
+    Ok(())
 }
 pub fn installed(root: &Path) -> [bool; 3] {
     std::array::from_fn(|index|require(root,index).is_ok())
@@ -151,7 +143,7 @@ mod tests {
         let file=dir.join("test.bin");
         let part=dir.join("test.part");
         let pack=Pack{name:"test.bin".into(),url:String::new(),size:4,
-            sha256:format!("{:x}",Sha256::digest(b"good"))};
+            sha256:Sha256::digest(b"good").iter().map(|b|format!("{b:02x}")).collect::<String>()};
         fs::write(&file,b"good").unwrap();
         fs::write(&part,b"bad!").unwrap();
         let stop=AtomicBool::new(false);

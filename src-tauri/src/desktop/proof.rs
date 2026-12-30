@@ -61,7 +61,7 @@ fn destination_matches(actual:&str,expected:&str)->bool {
     let b=expected.strip_prefix("https://").unwrap_or(expected).trim_end_matches('/');
     let a=a.strip_prefix("www.").unwrap_or(a);
     let b=b.strip_prefix("www.").unwrap_or(b);
-    a==b || (!b.contains('/') && a.strip_prefix(b).is_some_and(|s|s.starts_with('/')))
+    a==b
 }
 
 // Verify the browser chrome, never a page title or a page-provided success message.
@@ -72,7 +72,16 @@ fn address(t:&Target,url:&str,gate:&Gate,id:u64)->Result<bool> {
     for (label,node) in scan(&ui,h,gate,id,true)? {
         if !matches!(label.to_ascii_lowercase().as_str(),"address and search bar"|"address bar"|"search or enter address"|"search with google or enter address") {continue;}
         unsafe {
-            if !matches!(node.CurrentIsPassword(),Ok(BOOL(0))) { continue; }
+            let walker=ui.ControlViewWalker().map_err(|e|e.to_string())?;
+            let mut ancestor=node.clone();
+            let mut chrome=false;
+            for _ in 0..24 {
+                let Ok(parent)=walker.GetParentElement(&ancestor) else {break};
+                if parent.CurrentControlType().is_err() || parent.CurrentControlType().is_ok_and(|kind|kind==UIA_DocumentControlTypeId) { break; }
+                if parent.CurrentNativeWindowHandle().is_ok_and(|handle|handle==h) {chrome=true;break;}
+                ancestor=parent;
+            }
+            if !chrome || !matches!(node.CurrentIsPassword(),Ok(BOOL(0))) { continue; }
             let Ok(value)=node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|v|v.CurrentValue()) else {continue};
             if !destination_matches(&value.to_string(),url) {return Ok(false);}
             matches+=1;

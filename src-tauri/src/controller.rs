@@ -103,6 +103,7 @@ pub enum Status { Accepted, Completed, Interrupted, Rejected, Uncertain }
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub task:u64, pub step:usize, pub observation:u64, pub elapsed_ms:u64,
+    pub observed_ms:u64,
     pub stage:&'static str, pub status:Status, pub frame:Frame,
 }
 pub struct Task {
@@ -115,6 +116,7 @@ impl Task {
     }
     pub fn event(&self, stage:&'static str, status:Status) -> Event {
         Event { task:self.id,step:self.index,observation:self.counter,
+            observed_ms:self.observed.duration_since(self.started).as_millis() as u64,
             elapsed_ms:self.started.elapsed().as_millis() as u64,stage,status,frame:self.evidence.frame.clone() }
     }
     pub fn check(&self, gate:&Gate) -> Result<()> {
@@ -130,12 +132,14 @@ impl Task {
             return Err("Review expired. Check the target again.".into());
         }
         if fresh != self.evidence { return Err("The reviewed target changed. Nothing more was sent.".into()); }
+        self.observed=Instant::now();
         self.executed=true;
         self.counter+=1;
         Ok(())
     }
     pub fn observed(&mut self, frame:Frame) {
         self.counter+=1;
+        self.observed=Instant::now();
         self.evidence.frame=frame;
     }
     pub fn advance(&mut self, status:Status, fresh:Evidence) -> Result<()> {

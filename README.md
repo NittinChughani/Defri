@@ -3,6 +3,34 @@
 <p align="center">A voice assistant for Windows that stays at the top of your screen.</p>
 <p align="center"><img src="docs/home.png" alt="Defri at rest"><br><img src="docs/listening.png" alt="The listening indicator and waveform"></p>
 
+## Current version · 0.7.0
+
+Defri checks the window, display and named controls again when a review is approved. It checks supported destinations and editor contents after dispatch. An eye on the receipt means that the result needs checking. The bar keeps the result under **Activity**.
+
+| Request | Expected behavior |
+| --- | --- |
+| Open YouTube | Open the site directly. With Window access, look for the exact address in a supported foreground browser. |
+| Open Notepad and type Hello | Open the editor, check the window and ask for a separate text review. Only an empty, focused editor can receive the text. |
+| Move the pointer to Back | Review a visible, uniquely named control before moving the pointer. |
+| Drag Home to Favorites | Review a drag between two unique controls in the same visible window. A changed or covered target can stop the gesture. |
+| Press Shift Tab | Move keyboard focus back one field after review. |
+| Hold Shift for 300 ms | Release the key automatically, including when interrupted. |
+| Wait 1 second | Wait while checking for changes to focus, display or user input. |
+
+**Preview only** in Settings → Access → Individual permissions shows a proposed action without creating an executable approval. Disable **Instant actions** to review routine commands. Direct controls still require Window access. Physical gestures always need review. The Input permission for pointer gestures and navigation keys shares the Click control switch. No free-form scripts or coordinates can be suggested by a model.
+
+**Queue** saves an editable request in Activity. **Pause** stops the current turn and saves a progress note. Choose the entry to edit the remaining work before resubmitting. Nothing auto-resumes. Up to 12 queued or paused requests are stored in memory separately from the last 25 results. Clear either list in Activity. Stop and Escape do not undo actions already sent.
+
+**Microphone options** in Settings → Voice lets you choose the recording device and request or disable voice processing. On a streaming failure, a short English recording can be replayed once through the live decoder before multilingual fallback. Recovery requires review. The 28-second recording limit ends the turn without dispatching truncated words.
+
+<details>
+<summary>Previous updates</summary>
+
+- **0.6** added Windows folders, browser searches, worker deadlines, local timing summaries and a fallback speech process.
+- **0.5** added direct launches, focus recovery and checks for conflicting speech readings.
+
+</details>
+
 ## Install
 
 Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The full installer includes English streaming, multilingual speech, local planning and vision. It can install the Microsoft WebView2 runtime if missing, which may need a network connection. No model manager, keys or account are needed to use Defri.
@@ -55,9 +83,9 @@ For “click View then click Zoom”, approve the first click. Defri reads the c
 
 ## Speech and downloads
 
-**Settings → Display → Local performance** summarizes the last 64 stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification measures the wait for the second reading and comparison. On systems with at least 1.5 GiB available, Defri starts loading the fallback recognizer while you speak. One unused process stays ready for up to 40 seconds after the latest voice request. Each recording gets its own process and is never reused. Reopen Settings to refresh.
+**Settings → Display → Local performance** summarizes bounded in-memory stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification measures the wait for the second reading and comparison. On systems with at least 1.5 GiB available, Defri starts loading the fallback recognizer while you speak. One unused process stays ready for up to 40 seconds after the latest voice request. Each recording gets its own process and is never reused. Reopen Settings to refresh.
 
-The English worker has an eight-second startup limit and two-second block deadline. If audio falls behind, Defri stops queueing blocks and uses the recorded turn once. The second pass has a duration-dependent 7–22 second processing limit. Retry starts a new turn. A late result cannot approve an old task. Common mixed-language instructions include “YouTube kholo” and “ری سائیکل بن کھولو” with automatic or Urdu recognition.
+The English worker has an eight-second startup limit and two-second block deadline. If audio falls behind, Defri stops queueing blocks and retains one recording for a bounded recovery attempt. The second pass has a duration-dependent 7–22 second processing limit. Retry starts a new turn. A late result cannot approve an old task. Common mixed-language instructions include “YouTube kholo” and “ری سائیکل بن کھولو” with automatic or Urdu recognition.
 
 English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 384 ms (longer after incomplete phrases) or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Uncertain words and unmatched instructions can trigger a second local recognition pass. Conflicting recognized commands stop before execution. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Actions recovered from worker failure require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
 
@@ -67,19 +95,23 @@ English streams to a local recognizer in 128 ms blocks. Partial captions are pro
 | Guidance | 508 MiB | Plan actions and answer questions locally. |
 | Vision | 196 MiB | Add selected images to Guidance. |
 
-The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. They add about 885 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
+The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. The desktop verifies the model files again, keeps a read-only Windows handle that prevents in-place changes during use, and rejects corrupt or incomplete files. Quit Defri before updating the installation. They add about 885 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
 
 ## Window guidance
 
 With window access enabled, choose a supported visible Notepad, Calculator, Chrome, Brave, Edge or Firefox window. The default attachment includes accessible control names for one request. **Include a snapshot** allows a client-area image and available Windows OCR. Select a half-window crop to restrict the image and OCR input. Cropped requests omit the separate control list. Avoid sharing private information. Protected or accelerated windows may return incomplete images. Keep the target visible and reselect it if its title changes.
 
-- **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** invokes a matching, uncovered control after approval. When a description does not match a label in an attached window, Defri can use the model to suggest an available label for the requested click or highlight. Check the proposed label before approving.
+- **Inspect window** lists visible controls. **Highlight Back** marks a named control for a few seconds without clicking. **Click Back** uses a physical click after checking the control under the pointer. Explicit background requests use an accessibility invocation when supported. When a description does not match a label in an attached window, Defri can use the model to suggest an available label for the requested click or highlight. Check the proposed label before approving.
 - **Watch for changes** samples a reduced copy of the selected client area twice per second for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.
 - **Type Hello** targets an empty Notepad editor. **Note Intro.txt: Hello** creates and verifies a new file in a chosen folder without opening a separate app. Existing files are preserved.
 
 ## Local processing
 
 Defri keeps the English speech model in memory and resets recognition between turns. Free-form requests launch a local inference process with a temporary authenticated loopback connection. The planner stays warm for up to 90 seconds after a reply. Cancelling during inference terminates the running helper. Quick commands skip language model loading. Defri stores preferences locally and keeps up to 25 results in memory. It does not save audio or snapshots. Websites and external apps can use the network.
+
+## Verification and limits
+
+See [desktop checks](docs/Verification.md) and [runtime notices](docs/Runtime.txt). Defri uses bounded tasks on Windows x64. It cannot operate every application, prove a remote website accepted a form or automatically dismiss an unexpected dialog. An observed browser address confirms navigation, not page contents. Manual typing into arbitrary fields, cross-window drags and unrestricted model-directed input are unavailable.
 
 ## Development
 

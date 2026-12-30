@@ -740,6 +740,12 @@ async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>, allow
                 emit(&task,"stale",Status::Rejected);
                 return Err(e);
             }
+            // If a later control already exists, its mere presence is not
+            // evidence that this click opened the requested view.
+            let before_next=if let Some(next @ Action::Click{..})=steps.get(i+1) {
+                proof::evidence(next,target.as_ref(),gate,id).ok()
+            } else {None};
+            task.check(gate)?;
             emit(&task,"acting",Status::Accepted);
             let start=std::time::Instant::now();
             let result=desktop::execute(&task.evidence,batch,background,action.clone(),target.clone(),dir.clone(),speed,gate,id);
@@ -761,6 +767,11 @@ async fn approve(app: AppHandle, id: u64, speed: u32, step: Option<usize>, allow
             if let Some(Action::Click{label})=next {
                 let t=target.as_ref().ok_or("Missing window.")?;
                 desktop::wait_control(t,label,gate,id).map_err(|e|format!("Click sent. {e}"))?;
+                let after=proof::evidence(&steps[i+1],Some(t),gate,id)?;
+                if before_next.as_ref()==Some(&after) {
+                    emit(&task,"unchanged",Status::Uncertain);
+                    return Err("The next control was already visible. Check the previous click before continuing.".into());
+                }
                 outcome.status=Status::Completed;
             }
             task.check(gate)?;
@@ -888,7 +899,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler({
-            let dispatch=tauri::generate_handler![
+            let dispatch:fn(tauri::ipc::Invoke<tauri::Wry>)->bool=tauri::generate_handler![
             begin,
             stop,
             position,
