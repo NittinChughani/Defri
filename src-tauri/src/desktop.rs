@@ -742,43 +742,46 @@ pub fn execute(
                     let literal=normalized(&text).replace('\n', if typ=="edit" {"\r\n"} else {"\r"});
                     let parts=literal_chunks(&literal,batch.clamp(16,512));
                     let initial=window::last_input()?;
+                    let focused=|| {
+                        GetForegroundWindow()==h && GetAncestor(child,GA_ROOT)==h
+                            && window::last_input()==Ok(initial)
+                            && matches!(edit.CurrentIsPassword(),Ok(BOOL(0)))
+                            && edit.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
+                    };
                     let mut sent=0;
+                    let mut expected=String::with_capacity(literal.len());
+                    let mut buffer=vec![0u16;text.len()*2+3];
                     for part in parts {
                         gate.check(id).map_err(|_|format!("Stopped after {sent} characters. Check the editor."))?;
-                        if GetForegroundWindow()!=h || GetAncestor(child,GA_ROOT)!=h
-                            || window::last_input()?!=initial || !matches!(edit.CurrentIsPassword(),Ok(BOOL(0)))
-                            || !edit.CurrentHasKeyboardFocus().is_ok_and(|v|v.as_bool())
-                        {return Err(format!("Typing paused after {sent} characters. Check the editor."));}
+                        if !focused() {return Err(format!("Typing paused after {sent} characters. Check the editor."));}
                         let data:Vec<_>=part.encode_utf16().chain(Some(0)).collect();
-                        // EM_REPLACESEL is marshalled by Windows for standard edit controls.
-                        if SendMessageTimeoutW(child,0x00c2,WPARAM(1),LPARAM(data.as_ptr() as isize),
-                            SMTO_ABORTIFHUNG,300,None).0==0 {
-                            return Err(format!("Reached {sent} characters. Check for a partial insertion."));
+                        gate.check(id)?;
+                        // A timeout can occur after the editor accepted text.
+                        // Never send a chunk twice. Only retry the read.
+                        let acknowledged=SendMessageTimeoutW(child,0x00c2,WPARAM(1),LPARAM(data.as_ptr() as isize),
+                            SMTO_ABORTIFHUNG,300,None).0!=0;
+                        expected.push_str(part);
+                        let deadline=std::time::Instant::now()+Duration::from_millis(1200);
+                        loop {
+                            gate.check(id)?;
+                            if !focused() {return Err(format!("Verified {sent} characters before focus or input changed. Check the last insertion."));}
+                            let mut n=0usize;
+                            let read=SendMessageTimeoutW(child,WM_GETTEXT,WPARAM(buffer.len()),
+                                LPARAM(buffer.as_mut_ptr() as isize),SMTO_ABORTIFHUNG,100,Some(&mut n)).0!=0;
+                            if read {
+                                if prefix_matches(&expected,&buffer,n) {break;}
+                                if acknowledged {return Err(format!("Text changed after {sent} verified characters. Check the document."));}
+                            }
+                            if std::time::Instant::now()>=deadline {
+                                return Err(format!("Verified {sent} characters. The editor stopped responding. Check the last insertion."));
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
                         }
-                        sent+=part.chars().count();
+                        sent+=normalized(part).chars().count();
                     }
                     gate.check(id)?;
-                    let mut actual = vec![0u16; text.len() * 2 + 2];
-                    let mut n = 0usize;
-                    if GetForegroundWindow() != h
-                        || GetAncestor(child, GA_ROOT) != h
-                        || SendMessageTimeoutW(
-                            child,
-                            WM_GETTEXT,
-                            WPARAM(actual.len()),
-                            LPARAM(actual.as_mut_ptr() as isize),
-                            SMTO_ABORTIFHUNG,
-                            300,
-                            Some(&mut n),
-                        )
-                        .0 == 0
-                        || n >= actual.len()
-                        || normalized(&String::from_utf16_lossy(&actual[..n])) != normalized(&text)
-                    {
-                        return Err(
-                            "Could not verify the typed text. Check the document before retrying."
-                                .into(),
-                        );
+                    if !focused() || normalized(&expected)!=normalized(&text) {
+                        return Err("Check the editor before continuing.".into());
                     }
                     Ok("Verified the text in Notepad. Review before saving.".into())
                 },
@@ -788,6 +791,11 @@ pub fn execute(
     }
 }
 
+fn prefix_matches(expected:&str,buf:&[u16],n:usize)->bool {
+    // Reserve space beyond the longest possible expected value. A truncated
+    // reply, a replacement character from invalid UTF-16 or extra text fails.
+    n<buf.len().saturating_sub(1) && String::from_utf16(&buf[..n]).is_ok_and(|s|normalized(&s)==normalized(expected))
+}
 fn literal_chunks(mut s:&str,limit:usize)->Vec<&str>{
     let mut pieces=Vec::new();
     while !s.is_empty() {
@@ -807,6 +815,19 @@ static DESKTOP_TEST:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_duplicate_or_invalid_text_blocks_continuation() {
+        let expected="Line one\rسلام 😊";
+        for (value,ok) in [("Line one\r\nسلام 😊",true), ("Line one",false),
+            ("Line one\rسلام 😊😊",false),("Line one\rسلام 😃",false)] {
+            let mut buf=value.encode_utf16().collect::<Vec<_>>();
+            let n=buf.len();
+            buf.extend([0,0]);
+            assert_eq!(prefix_matches(expected,&buf,n),ok);
+            assert!(!prefix_matches(expected,&buf[..n+1],n));
+        }
+        assert!(!prefix_matches("�",&[0xd800,0,0],1));
+    }
     #[test]
     fn unicode_chunks_preserve_line_breaks_and_literals() {
         let text="آپ 😊\r\nC++\t& ‘quoted’\n".repeat(90);
