@@ -1,6 +1,6 @@
 <p align="center"><img src="public/touch.png" alt="" width="85"></p>
 <h1 align="center">Defri</h1>
-<p align="center">A voice assistant for Windows that stays at the top of your screen.</p>
+<p align="center">A Voice assistant for Windows that stays at the top of your screen.</p>
 <p align="center"><img src="docs/home.png" alt="Defri at rest"><br><img src="docs/listening.png" alt="The listening indicator and waveform"></p>
 
 ## Current version · 0.7.0
