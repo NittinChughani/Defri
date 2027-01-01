@@ -39,7 +39,11 @@ async function desktop(page: Page) {
           if (cmd === "stream_audio" && data.id && (window as any).brokenWorker)
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
-            return "minimize the window";
+            return {
+              text: "minimize the window",
+              review: false,
+              conflict: false,
+            };
           if (cmd === "stream_audio" && data.id && (window as any).negated) {
             return data.end
               ? { text: "open calculator", retry: false }
@@ -58,8 +62,17 @@ async function desktop(page: Page) {
             return data.end ? { text, retry } : text;
           }
           if (cmd === "transcribe" && (window as any).unclear)
-            return "open instagram in brave";
-          if (cmd === "transcribe") throw Error("Unnecessary full turn");
+            return {
+              text: "open instagram in brave",
+              review: false,
+              conflict: false,
+            };
+          if (cmd === "transcribe")
+            return {
+              text: "Open Calculator.",
+              review: !!(window as any).lowConfidence,
+              conflict: !!(window as any).disagree,
+            };
           if (cmd === "plan") {
             if (data.prompt === "Click File")
               throw "Several controls match. Which one did you mean?";
@@ -175,7 +188,7 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
       (window as any).streams.every((s: MediaStream) => !s.active),
     ),
   ).toBe(true);
-  expect(await count(page, "transcribe")).toBe(0);
+  expect(await count(page, "transcribe")).toBe(1);
   const blocks = await page.evaluate(() =>
     (window as any).requests
       .filter((r: any) => r.cmd === "stream_audio" && r.data.id !== null)
@@ -502,7 +515,7 @@ test("expired recognition keeps the caption and a fresh turn can run exactly onc
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
   await expect(page.getByRole("alert")).toContainText("too long", {
-    timeout: 22000,
+    timeout: 25000,
   });
   await expect(page.getByText(/Heard.*star gram/)).toBeVisible();
   expect(await count(page, "plan")).toBe(0);

@@ -235,52 +235,8 @@ async fn prepare_speech(app: AppHandle, id: u64, language: String) -> Result<()>
     model::prepare(root(&app)?, language).await
 }
 #[tauri::command]
-async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<String> {
-    if audio.len()>1280000 {return Err("Recording too long.".into());}
-    // A blocked WebView or a slow first startup can leave the decoder
-    // healthy but missing blocks. Replay from sample zero on a distinct
-    // turn, only for short English turns with no final reading.
-    if language=="en" && first.is_none() && audio.len()<=256000 {
-        let owner=app.clone();
-        let pcm=audio.clone();
-        let attempt=tauri::async_runtime::spawn_blocking(move||->Result<Option<String>>{
-            use base64::{engine::general_purpose::STANDARD,Engine};
-            let session=owner.state::<Session>();
-            let gate=&session.gate;
-            let start=std::time::Instant::now();
-            let mut lock=session.decoder.lock().unwrap();
-            let check=|| {
-                gate.check(id)?;
-                if start.elapsed().as_millis()>1500 {return Err("Replay expired.".into());}
-                Ok(())
-            };
-            check()?;
-            if lock.is_none() {
-                let worker=Worker::start_checked(&root(&owner)?,check);
-                session.timings.lock().unwrap().record("restart",start.elapsed(),worker.is_ok());
-                *lock=Some(worker?);
-            }
-            let Some(worker)=lock.as_mut() else {return Ok(None)};
-            let bytes=STANDARD.decode(pcm).map_err(err)?;
-            if bytes.len()<6400 || bytes.len()%2!=0 {return Err("Incomplete speech.".into());}
-            let replay=id | (1<<63);
-            let result=(||->Result<Option<String>>{
-                for chunk in bytes.chunks(8192) {
-                    worker.push_checked(replay,STANDARD.encode(chunk),false,check)?;
-                }
-                let text=worker.push_checked(replay,String::new(),true,check)?;
-                let request=crate::route::Request::new(&text);
-                Ok((!request.needs_second_pass(worker.uncertain) && matches!(request.direct(),Ok(Some(_)))).then_some(text))
-            })();
-            if result.is_err() {lock.take();}
-            session.timings.lock().unwrap().record("replay",start.elapsed(),matches!(&result,Ok(Some(_))));
-            result
-        });
-        if let Ok(Ok(Ok(Some(text))))=tokio::time::timeout(std::time::Duration::from_millis(1550),attempt).await {
-            app.state::<Session>().gate.check(id)?;
-            return Ok(text);
-        }
-    }
+async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<Value> {
+    app.state::<Session>().gate.check(id)?;
     ready(&app,0).await?;
     let state = app.state::<Session>();
     let task = {
@@ -294,17 +250,23 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
         task
     };
     let started = std::time::Instant::now();
-    let result = task.await.map_err(err)?.and_then(|text| match first {
-        Some(original) => crate::route::reconcile(&original, &text),
-        None => Ok(text),
-    });
+    let result = task.await.map_err(err)?;
     {
         let mut current=state.inference.lock().unwrap();
         state.gate.check(id)?;
         current.take();
     }
     state.timings.lock().unwrap().record("verification", started.elapsed(), result.is_ok());
-    result
+    let final_words=result?;
+    let mismatch=first.as_deref().is_some_and(|caption| {
+        let request=crate::route::Request::new(caption);
+        // Punctuation and capitalisation in dictation are reviewed as literal
+        // content. A caption may veto a command, never replace the final text.
+        let literal=|s:&str|s.to_ascii_lowercase().starts_with("type ");
+        !(literal(&request.words) && literal(&final_words.text)) &&
+            crate::route::reconcile(caption,&final_words.text).is_err()
+    });
+    Ok(json!({"text":final_words.text,"review":final_words.review,"conflict":mismatch}))
 }
 #[tauri::command]
 async fn sample(target: Target, area: desktop::Area) -> Result<String> {

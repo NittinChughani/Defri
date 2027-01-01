@@ -3,6 +3,13 @@
     "resources": [
       "runtime/*.txt",
       "runtime/english/",
+      "runtime/speech/packages/",
+      "runtime/speech/model/*.json",
+      "runtime/speech/*.zip",
+      "runtime/speech/*.txt",
+      "runtime/speech/*._pth",
+      "runtime/speech/*.py",
+      "runtime/speech/*.pyd",
       "runtime/speech/*.dll",
       "runtime/speech/*.exe",
       "runtime/vision/*.dll",

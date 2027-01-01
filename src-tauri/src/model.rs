@@ -71,24 +71,6 @@ fn command(dir: &Path, exe: &str) -> Command {
         .stdout(Stdio::null());
     cmd
 }
-fn wave(pcm: &[u8]) -> Result<Vec<u8>> {
-    if pcm.len() % 2 != 0 || !(6400..=960000).contains(&pcm.len()) {
-        return Err("Speak for up to 30 seconds.".into());
-    }
-    let len = pcm.len() as u32;
-    let mut out = b"RIFF".to_vec();
-    out.extend((len + 36).to_le_bytes());
-    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    out.extend(16000u32.to_le_bytes());
-    out.extend(32000u32.to_le_bytes());
-    out.extend(b"\x02\0\x10\0data");
-    out.extend(len.to_le_bytes());
-    out.extend(pcm);
-    Ok(out)
-}
-// whisper-cli loads its model before reading the first WAV from stdin.
-// Hold at most one unused, audio-free process for a short burst of turns.
-// Once taken, its stdin and output belong exclusively to that turn.
 // Only stage codes, durations and success flags reach diagnostics.
 static STAGES:std::sync::Mutex<std::collections::VecDeque<Value>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -102,122 +84,108 @@ pub fn stages(clear:bool)->Vec<Value> {
     if clear {rows.clear();}
     rows.iter().cloned().collect()
 }
+// One request at a time. A cancelled future owns the worker until the entire
+// response has been consumed, so a late reply can never enter the next turn.
 struct Standby {
     child: Child,
-    job: Job,
+    _job: Job,
     root: PathBuf,
-    language: String,
-    short: bool,
     since: std::time::Instant,
 }
 #[cfg(test)]
 pub static REPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STANDBY: tokio::sync::Mutex<Option<Standby>> = tokio::sync::Mutex::const_new(None);
 
-fn recognizer(root: &Path, language: &str, short: bool) -> Result<Standby> {
+fn recognizer(root: &Path) -> Result<Standby> {
     #[cfg(windows)]
     crate::packs::require(root,0)?;
-    if !matches!(language, "en" | "ur" | "auto") { return Err("Invalid language.".into()); }
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)).to_string();
     let start=std::time::Instant::now();
-    let child = command(&root.join("speech"), "whisper-cli.exe")
-        .args([
-            "-m",
-            "multi.bin",
-            "-nt",
-            "-np",
-            "-ng",
-            "-t",
-            &threads,
-            // 512 encoder positions span 10.24 s. Use this only for up to
-            // 8 s of PCM so short requests do not encode 30 s of padding.
-            "-ac", if short { "512" } else { "0" },
-            "-bs", "1",
-            "-bo", "1",
-            "-nf",
-            "-l",
-            language,
-            // A distinct output stem enables the stdout callback for pipe input.
-            // No file output flag is used, so neither audio nor text is persisted.
-            "-of",
-            "caption",
-            "-f",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn();
+    let child = command(&root.join("speech"), "python.exe")
+        .args(["-IB", "recognize.py"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
     measure("spawn",start,child.is_ok());
-    let child=child.map_err(|_| "Speech worker could not start. Repair the Defri installation.")?;
+    let child=child.map_err(|_|"Speech worker could not start. Repair the Defri installation.")?;
     let job = contain(&child)?;
-    Ok(Standby {child, job, short, root: root.to_path_buf(), language: language.into(), since: std::time::Instant::now()})
+    Ok(Standby { child, _job:job, root:root.to_path_buf(), since:start })
 }
 
-impl Standby {
-    fn usable(&mut self, root: &Path, language: &str) -> bool {
-        self.root == root && self.language == language && matches!(self.child.try_wait(), Ok(None))
-    }
+fn reusable(slot:&mut Option<Standby>, root:&Path)->bool {
+    slot.as_mut().is_some_and(|s|s.root==root && matches!(s.child.try_wait(),Ok(None)))
 }
-
-pub async fn prepare(root: PathBuf, language: String) -> Result<()> {
-    let mut slot = STANDBY.lock().await;
-    if !slot.as_mut().is_some_and(|s| s.usable(&root, &language)) {
-        slot.take();
-        *slot = Some(recognizer(&root, &language, true)?);
-    }
-    let since = std::time::Instant::now();
-    slot.as_mut().unwrap().since = since;
+fn park(mut worker:Standby,slot:&mut Option<Standby>) {
+    let since=std::time::Instant::now();
+    worker.since=since;
+    *slot=Some(worker);
     tokio::spawn(async move {
-        sleep(Duration::from_secs(40)).await;
-        let mut slot = STANDBY.lock().await;
-        if slot.as_ref().is_some_and(|s| s.since == since) { slot.take(); }
+        sleep(Duration::from_secs(90)).await;
+        let mut slot=STANDBY.lock().await;
+        if slot.as_ref().is_some_and(|s|s.since==since){slot.take();}
     });
+}
+pub async fn prepare(root:PathBuf,language:String)->Result<()> {
+    language_code(&language)?;
+    let mut slot=STANDBY.lock().await;
+    let worker=if reusable(&mut slot,&root){slot.take().unwrap()}else{
+        slot.take();
+        recognizer(&root)?
+    };
+    park(worker,&mut slot);
     Ok(())
 }
 
-fn short_turn(pcm_bytes: usize) -> bool {
-    pcm_bytes <= 8 * 16000 * 2
+fn language_code(language:&str)->Result<u8>{
+    match language {"en"=>Ok(0),"ur"=>Ok(1),"auto"=>Ok(2),_=>Err("Invalid speech language.".into())}
 }
-
-pub async fn transcribe(root: PathBuf, audio: String, language: String) -> Result<String> {
-    if !matches!(language.as_str(), "en" | "ur" | "auto") || audio.len() > 1280000 {
-        return Err("Invalid speech options.".into());
+fn packet(audio:&str,language:&str)->Result<Vec<u8>> {
+    let code=language_code(language)?;
+    if audio.len()>1194670 {return Err("Recording too long.".into());}
+    let pcm=STANDARD.decode(audio).map_err(err)?;
+    if pcm.len()%2!=0 || !(6400..=896000).contains(&pcm.len()) {
+        return Err("Incomplete audio. Try again.".into());
     }
-    let wav = wave(&STANDARD.decode(audio).map_err(err)?)?;
-    let budget = Duration::from_secs(7 + (wav.len() / 32000).min(15) as u64);
-    let short = short_turn(wav.len() - 44);
-    let standby = STANDBY.lock().await.take();
-    let Standby {mut child, job: _job, ..} = match standby {
-        Some(mut process) if process.short == short && process.root == root && process.language == language => {
-            if process.usable(&root, &language) { process } else { recognizer(&root, &language, short)? }
-        }
-        _ => recognizer(&root, &language, short)?,
+    let mut request=Vec::with_capacity(pcm.len()+5);
+    request.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    request.push(code);
+    request.extend_from_slice(&pcm);
+    Ok(request)
+}
+#[derive(serde::Deserialize,serde::Serialize,Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Transcript {
+    pub text:String,
+    pub review:bool,
+}
+pub async fn transcribe(root:PathBuf,audio:String,language:String)->Result<Transcript> {
+    use tokio::io::AsyncReadExt;
+    let data=packet(&audio,&language)?;
+    let mut slot=STANDBY.lock().await;
+    let mut worker=if reusable(&mut slot,&root){slot.take().unwrap()}else{
+        slot.take();
+        recognizer(&root)?
     };
-    let started=std::time::Instant::now();
-    let mut input=child.stdin.take().ok_or("Speech input pipe closed.")?;
-    let write=timeout(budget,input.write_all(&wav)).await;
-    measure("write",started,matches!(&write,Ok(Ok(_))));
-    write.map_err(|_|"Speech took too long while sending audio. Retry or edit the request.")?
-        .map_err(|_|"Speech worker closed while receiving audio.")?;
-    drop(input);
-    let decoding=std::time::Instant::now();
-    let output=timeout(budget.saturating_sub(started.elapsed()),child.wait_with_output()).await;
-    measure("decode",decoding,matches!(&output,Ok(Ok(r)) if r.status.success()));
-    let output=output.map_err(|_|"Speech took too long while recognizing words. Retry or edit the request.")?
-        .map_err(err)?;
-    #[cfg(test)]
-    eprintln!(
-        "Recognizer output: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    if !output.status.success() {
-        return Err(format!("Speech engine could not start ({})", output.status));
+    let start=std::time::Instant::now();
+    let pipe=worker.child.stdin.as_mut().ok_or("Speech input closed.")?;
+    let sent=timeout(Duration::from_secs(8),pipe.write_all(&data)).await;
+    measure("write",start,matches!(&sent,Ok(Ok(_))));
+    sent.map_err(|_|"Speech startup took too long. Retry or edit the words.")?
+        .map_err(|_|"Speech worker stopped. Check your installation.")?;
+    let output=worker.child.stdout.as_mut().ok_or("Speech output closed.")?;
+    let start=std::time::Instant::now();
+    let read=async {
+        let n=output.read_u32_le().await.map_err(|_|"Speech worker stopped. Retry the request.")?;
+        if n==0 || n>32768 {return Err("Invalid speech response.".to_string());}
+        let mut bytes=vec![0;n as usize];
+        output.read_exact(&mut bytes).await.map_err(|_|"Incomplete speech response.")?;
+        serde_json::from_slice::<Transcript>(&bytes).map_err(|_|"Invalid speech response.".into())
+    };
+    let result=timeout(Duration::from_secs(12+(data.len()/32000).min(15) as u64),read).await;
+    measure("decode",start,matches!(&result,Ok(Ok(_))));
+    let result=result.map_err(|_|"Speech took too long. Retry or edit the words.")??;
+    park(worker,&mut slot);
+    if result.text.trim().is_empty() || result.text.starts_with(['[','(']) {
+        return Err("No clear speech detected. Retry or edit your request.".into());
     }
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if line.is_empty() || line.starts_with('[') || line.starts_with('(') {
-        return Err("No clear speech detected. Try again.".into());
-    }
-    Ok(line)
+    Ok(result)
 }
 fn request(prompt: &str, labels: Vec<String>, pixels: Option<Vec<u8>>) -> Value {
     let rules = "Give a short spoken answer in the user's language. Guide the user through one step. You cannot take actions. Never claim to have acted.";
@@ -428,20 +396,21 @@ pub async fn run(
 mod tests {
     use super::*;
     #[test]
-    fn long_turns_keep_full_encoder_context() {
-        assert!(short_turn(8 * 32000));
-        assert!(!short_turn(8 * 32000 + 2));
-        assert!(!short_turn(28 * 32000));
+    fn speech_packet_keeps_every_sample() {
+        for n in [6400,8*32000,8*32000+2,896000] {
+            let pcm=vec![123;n];
+            let bytes=packet(&STANDARD.encode(&pcm),"ur").unwrap();
+            assert_eq!(&bytes[..4],&(n as u32).to_le_bytes());
+            assert_eq!(bytes[4],1);
+            assert_eq!(&bytes[5..],&pcm);
+        }
     }
     #[test]
-    fn speech_format() {
-        let pcm = vec![0; 32000];
-        let bytes = wave(&pcm).unwrap();
-        assert_eq!(bytes.len(), 32044);
-        assert_eq!(&bytes[36..40], b"data");
-        assert_eq!(&bytes[44..], pcm);
-        assert!(wave(&[]).is_err());
-        assert!(wave(&vec![0; 960002]).is_err())
+    fn bad_speech_never_reaches_the_worker() {
+        for n in [0,6398,6401,896002] {
+            assert!(packet(&STANDARD.encode(vec![0;n]),"en").is_err());
+        }
+        assert!(packet(&STANDARD.encode(vec![0;6400]),"other").is_err());
     }
     #[test]
     fn captions_and_images() {
@@ -489,19 +458,39 @@ mod tests {
             ))
             .unwrap();
         assert!(
-            spoken.to_lowercase().contains("calculator"),
-            "Speech check: {spoken}"
+            spoken.text.to_lowercase().contains("calculator"),
+            "Speech check: {spoken:?}"
         );
-        assert!(rt.block_on(async { STANDBY.lock().await.is_none() }));
+        assert_eq!(warm_pid, rt.block_on(async { STANDBY.lock().await.as_ref().unwrap().child.id() }));
         let warm = started.elapsed();
         let browser_wav = std::path::PathBuf::from(std::env::var_os("DEFRI_TEST_WAV").unwrap()).with_extension("browser.wav");
         let audio = std::fs::read(&browser_wav).unwrap();
         let start = audio.windows(4).position(|v| v==b"data").unwrap()+8;
         let started = std::time::Instant::now();
-        let actual = rt.block_on(transcribe(root, STANDARD.encode(&audio[start..]), "en".into())).unwrap();
-        std::fs::write(browser_wav.with_extension("timings.txt"), format!("Synthetic secondary recognition on two different phrases, prepared Calculator {} ms, cold Instagram {} ms", warm.as_millis(), started.elapsed().as_millis())).unwrap();
-        let routed = crate::route::Request::new(&actual).direct().unwrap_or_else(|e| panic!("{actual}: {e}"));
-        assert!(matches!(routed.as_deref(),Some([Action::Browser{app,url}]) if app=="Brave" && url=="https://www.instagram.com/"),"{actual}");
+        let actual = rt.block_on(transcribe(root.clone(), STANDARD.encode(&audio[start..]), "en".into())).unwrap();
+        let mut report=format!("Turbo Calculator first {} ms, Instagram warm {} ms\n",warm.as_millis(),started.elapsed().as_millis());
+        let routed = crate::route::Request::new(&actual.text).direct().unwrap_or_else(|e| panic!("{actual:?}: {e}"));
+        assert!(matches!(routed.as_deref(),Some([Action::Browser{app,url}]) if app=="Brave" && url=="https://www.instagram.com/"),"{actual:?}");
+        for (file,expected) in [
+            ("youtube","open youtube"),("window","minimize the window"),
+            ("maximize","maximize the window"),("recycle","open recycle bin"),
+            ("search","search youtube in the search bar"),("negative","do not close the window")
+        ] {
+            let bytes=std::fs::read(browser_wav.with_file_name(format!("voice.{file}.wav"))).unwrap();
+            let i=bytes.windows(4).position(|x|x==b"data").unwrap()+8;
+            let started=std::time::Instant::now();
+            let actual=rt.block_on(transcribe(root.clone(),STANDARD.encode(&bytes[i..]),"en".into())).unwrap();
+            report.push_str(&format!("Turbo {file} {} ms, review {}\n",started.elapsed().as_millis(),actual.review));
+            let request=crate::route::Request::new(&actual.text);
+            if file=="negative" {assert!(request.advisory(),"{actual:?}");}
+            else {
+                let correct=crate::route::Request::new(expected).direct().unwrap().unwrap();
+                assert_eq!(request.direct(),Ok(Some(correct)),"{file}: {actual:?}");
+            }
+        }
+        assert!(rt.block_on(transcribe(root,STANDARD.encode(vec![0;32000]),"en".into())).is_err());
+        rt.block_on(async {STANDBY.lock().await.take();});
+        std::fs::write(browser_wav.with_extension("timings.txt"),report).unwrap();
     }
     #[cfg(windows)]
     #[test]

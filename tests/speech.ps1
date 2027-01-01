@@ -20,4 +20,10 @@ try {
     $voice.SetOutputToNull()
     $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "youtube.wav"), $format)
     $voice.Speak("Open YouTube.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "negative.wav"), $format)
+    $voice.Speak("Do not close the window.")
+    $voice.SetOutputToNull()
+    $voice.SetOutputToWaveFile([IO.Path]::ChangeExtension($env:DEFRI_TEST_WAV, "maximize.wav"), $format)
+    $voice.Speak("Maximize the window.")
 } finally { $voice.Dispose() }

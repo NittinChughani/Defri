@@ -95,24 +95,20 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T> {
 function timings(rows: Hardware["timings"] = []) {
   const names: Record<string, string> = {
     capture: "Microphone",
-    drain: "Queue drain",
     queue: "Queue full",
     caption: "Live caption",
-    finish: "Final response",
-    recovery: "Recovery request",
+    finish: "Caption check",
+    recovery: "Full speech turn",
     cancel: "Cancellation",
-    replay: "English replay",
     spawn: "Speech process",
     integrity: "Model verification",
     write: "Audio transfer",
     decode: "Recognition output",
     deadline: "Interface timeout",
     lost: "Microphone interrupted",
-    retry: "Uncertain speech",
     startup: "Speech startup",
-    restart: "Worker restart",
-    speech: "Final words",
-    verification: "Second pass",
+    speech: "Caption decoder",
+    verification: "Final transcript",
     plan: "Planning",
     execute: "Action",
   };
@@ -569,7 +565,10 @@ function App() {
   useEffect(() => {
     if (native && prefs.mic && prefs.language === "en") {
       void invoke("stream_audio", { id: null, audio: "", end: false }).catch(
-        (e) => warn(String(e)),
+        (e) =>
+          warn(
+            "Live captions unavailable. Final speech recognition still works.",
+          ),
       );
     }
   }, [prefs.mic, prefs.language]);
@@ -796,16 +795,14 @@ function App() {
       warn("Enable the microphone to speak to Defri.");
       return;
     }
-    if (prefs.language !== "en" && packs[0] === false) {
+    if (packs[0] === false) {
       settings();
       if (native)
         void invoke<Hardware>("hardware")
           .then(hardware)
           .catch(() => {});
       tabTo("Voice");
-      warn(
-        "Choose English for live commands or add multilingual speech in Downloads.",
-      );
+      warn("Repair the speech model in Downloads before using voice.");
       return;
     }
     if (!again) stopLoop();
@@ -827,12 +824,10 @@ function App() {
         cancel();
         return;
       }
-      if (packs[0]) {
-        void invoke("prepare_speech", {
-          id: token,
-          language: prefs.language,
-        }).catch(() => {});
-      }
+      void invoke("prepare_speech", {
+        id: token,
+        language: prefs.language,
+      }).catch(() => {});
       let partial = "";
       const hints = new Set<string>();
       const captureStart = performance.now();
@@ -853,8 +848,6 @@ function App() {
               if (queued >= 12) {
                 sampleStage("queue", captureStart, false);
                 streamFailed = true;
-                if (packs[0] === false)
-                  error("Speech fell behind. Please try again.");
                 return;
               }
               queued++;
@@ -886,8 +879,7 @@ function App() {
                 .catch((e) => {
                   if (now !== seq.current) return;
                   sampleStage("caption", captureStart, false);
-                  if (packs[0] !== false) streamFailed = true;
-                  else error(e);
+                  streamFailed = true;
                 })
                 .finally(() => {
                   queued--;
@@ -900,81 +892,63 @@ function App() {
           keys.current = false;
           sampleStage("capture", captureStart);
           const finishStart = performance.now();
-          say(streaming ? "Finishing speech" : "Recognizing speech");
+          say("Checking the words");
           view("waiting");
           try {
+            let first: string | null = null;
             if (streaming && !streamFailed) {
               try {
-                await within(pending, 1800);
-                sampleStage("drain", finishStart);
-              } catch (e) {
-                sampleStage("drain", finishStart, false);
-                if (packs[0] === false) throw e;
-                streamFailed = true;
-              }
-            }
-            if (now !== seq.current) return;
-            let phrase = "";
-            let retry = false;
-            if (streaming && !streamFailed) {
-              try {
-                const final = await within(
-                  invoke<{ text: string; retry: boolean }>("stream_audio", {
-                    id: token,
-                    audio: "",
-                    end: true,
+                // Give live captions a short chance to flag conflicts. They
+                // cannot block full-turn recognition or approve a command.
+                const caption = await within(
+                  pending.then(async () => {
+                    if (streamFailed || now !== seq.current) return null;
+                    return invoke<{ text: string; retry: boolean }>(
+                      "stream_audio",
+                      {
+                        id: token,
+                        audio: "",
+                        end: true,
+                      },
+                    );
                   }),
-                  2400,
+                  420,
                 );
                 if (now !== seq.current) return;
-                sampleStage("finish", finishStart);
-                phrase = final.text;
-                if (final.retry && packs[0] === false) {
-                  write(phrase);
-                  throw Error(
-                    "Check the words or add multilingual speech in Settings → Downloads.",
-                  );
-                }
-                retry = final.retry;
-                if (retry) {
-                  write(phrase);
-                  sampleStage("retry", finishStart);
-                }
-              } catch (e) {
-                // A silent turn is not a signal to guess with another model.
-                sampleStage("finish", finishStart, false);
-                if (packs[0] === false || String(e).includes("didn’t catch"))
-                  throw e;
+                if (caption?.text) {
+                  first = caption.text;
+                  write(first);
+                  const hint = spokenIntent(first);
+                  if (hint) hints.add(hint);
+                } else streamFailed = true;
+                sampleStage("finish", finishStart, !!first);
+              } catch {
                 streamFailed = true;
+                sampleStage("finish", finishStart, false);
               }
             }
-            if (!streaming || streamFailed || retry) {
-              if (now !== seq.current) return;
-              say(
-                retry
-                  ? "Checking the words"
-                  : streamFailed
-                    ? "Recovering speech"
-                    : "Recognizing speech",
-              );
-              const pcm = audio();
-              const seconds = Math.min(
-                15,
-                Math.ceil((pcm.length * 0.75) / 32000),
-              );
-              const recoveryStart = performance.now();
-              phrase = await within(
-                invoke<string>("transcribe", {
+            if (now !== seq.current) return;
+            const pcm = audio();
+            const seconds = Math.min(
+              15,
+              Math.ceil((pcm.length * 0.75) / 32000),
+            );
+            const final = await within(
+              invoke<{ text: string; review: boolean; conflict: boolean }>(
+                "transcribe",
+                {
                   id: token,
                   audio: pcm,
-                  first: retry ? phrase : null,
                   language: prefs.language,
-                }),
-                8000 + seconds * 1000 + (streamFailed ? 1550 : 0),
-              );
-              sampleStage("recovery", recoveryStart);
-            }
+                  first,
+                },
+              ),
+              15000 + seconds * 1000,
+            );
             if (now !== seq.current) return;
+            sampleStage("recovery", finishStart);
+            const phrase = final.text;
+            write(phrase);
             if (
               /^(cancel|stop|never mind|nevermind)[.!]?$/i.test(phrase.trim())
             ) {
@@ -985,6 +959,7 @@ function App() {
               throw Error("No final words arrived. Retry the request.");
             const finalIntent = spokenIntent(phrase);
             if (
+              final.conflict ||
               (finalIntent && [...hints].some((h) => h !== finalIntent)) ||
               (hints.has("negative") && finalIntent !== "negative") ||
               (hints.has("question") && finalIntent !== "question")
@@ -994,7 +969,15 @@ function App() {
                 "I heard a different action at the end. Which command did you mean?",
               );
             }
-            await submit(phrase, now, streamFailed);
+            if (
+              finalIntent === "negative" ||
+              /(?:^|\s)(?:نہیں|مت)(?:\s|$)/u.test(phrase)
+            ) {
+              throw Error(
+                "I heard a negative instruction. Nothing was run. Which command did you mean?",
+              );
+            }
+            await submit(phrase, now, streamFailed || final.review);
           } catch (e) {
             if (now === seq.current) {
               sampleStage(
@@ -1247,7 +1230,7 @@ function App() {
               )}
               {row(
                 "Speech language",
-                "English streams live. All audio stays on this PC.",
+                "English shows live captions. All languages use local recognition.",
                 <select
                   aria-label="Speech language"
                   value={prefs.language}
@@ -1291,8 +1274,8 @@ function App() {
                 {!packs.length
                   ? "Verifying local models…"
                   : packs[0]
-                    ? "Multilingual speech verified"
-                    : "Multilingual speech missing or damaged. Check Downloads."}
+                    ? "Offline speech verified"
+                    : "Speech missing or damaged. Check Downloads."}
               </p>
               <section>
                 {row(
@@ -1405,7 +1388,7 @@ function App() {
                         ? "Verifying…"
                         : progress + "% downloaded"
                       : [
-                          "181 MiB · ggerganov · MIT",
+                          "782 MiB · mukowaty · MIT",
                           "508 MiB · Unsloth · Apache 2.0",
                           "196 MiB · Unsloth · Apache 2.0",
                         ][i],
@@ -1498,7 +1481,7 @@ function App() {
             <details>
               <summary>Local performance</summary>
               <p className="caption">
-                Defri 0.7 · {prefs.language} ·{" "}
+                Defri 0.8 · {prefs.language} ·{" "}
                 {prefs.processed ? "Processed" : "Raw"} ·{" "}
                 {devices.find((d) => d.deviceId === prefs.device)?.label ||
                   "Windows default"}

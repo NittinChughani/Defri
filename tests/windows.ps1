@@ -14,8 +14,8 @@ Write-Output "Installed files $installedSize bytes"
 Get-Content (Join-Path $env:RUNNER_TEMP "voice.timings.txt")
 Get-Content (Join-Path $env:RUNNER_TEMP "voice.editor.txt")
 Get-Content (Join-Path $env:RUNNER_TEMP "voice.browser.timings.txt")
-if ($setup.Length -gt 1150MB) { throw "Offline installer exceeded its size budget" }
-foreach ($file in @("speech/multi.bin","vision/model.gguf","vision/projector.gguf","english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/whisper-cli.exe","vision/llama-server.exe")) {
+if ($setup.Length -gt 1900MB) { throw "Offline installer exceeded its size budget" }
+foreach ($file in @("speech/model/model.bin","vision/model.gguf","vision/projector.gguf","english/libvosk.dll","english/model/am/final.mdl","english/model/graph/Gr.fst","speech/python.exe","speech/recognize.py","vision/llama-server.exe")) {
     $copy = Get-FileHash "$install/runtime/$file"
     $source = Get-FileHash "$PSScriptRoot/../src-tauri/runtime/$file"
     if ($copy.Hash -ne $source.Hash) { throw "Installer changed $file" }
@@ -27,6 +27,9 @@ function Test-InstalledSpeech([string]$runtime) {
     $check = Start-Process -FilePath "$install/defri.exe" -ArgumentList @("--speech-check", "`"$runtime`"", "`"$env:DEFRI_TEST_WAV`"") -Wait -PassThru
     if ($check.ExitCode -ne 0) { throw "Installed speech check failed for $runtime" }
 }
+$recognizer = Start-Process -FilePath "$install/runtime/speech/python.exe" -WorkingDirectory "$install/runtime/speech" -ArgumentList "-IB","recognize.py","--check" -Wait -PassThru
+if ($recognizer.ExitCode -ne 0) { throw "Installed offline speech runtime failed" }
+Write-Output "Verified installed speech model and interpreter."
 # Resolve the same virtual folder as Defri without opening or changing files.
 $shell = New-Object -ComObject Shell.Application
 $bin = $shell.Namespace("shell:RecycleBinFolder")
