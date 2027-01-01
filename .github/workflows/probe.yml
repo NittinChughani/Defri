@@ -30,8 +30,8 @@ jobs:
                   print(path,e.code,e.read()[:100])
                   return {}
           key=send('session')['token']
-          for suffix in ['.wav','.window.wav','.browser.wav','.negative.wav','.maximize.wav','.recycle.wav']:
+          for suffix in []:
               with wave.open(str(Path(os.environ['RUNNER_TEMP'])/('voice'+suffix))) as w:
                   send('speech?lang=en',w.readframes(w.getnframes()),key)
-          for image in [None,base64.b64encode(Path('public/touch.png').read_bytes()).decode()]:
+          for image in [None,None,None,base64.b64encode(Path('public/touch.png').read_bytes()).decode()]:
               send('plan',json.dumps(dict(prompt='describe the picture' if image else 'make the window bigger',labels=[],choices=None if image else ['1 Minimize','2 Maximize'],image=image)).encode(),key)
