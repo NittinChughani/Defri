@@ -508,6 +508,7 @@ pub fn glide(h: HWND, point: POINT, speed: u32, gate: &Gate, id: u64) -> Result<
     }
 }
 
+#[cfg(test)]
 pub fn fixture(title: String) {
     use windows::core::w;
     unsafe {
@@ -538,6 +539,7 @@ pub fn fixture(title: String) {
 }
 
 // The recognition test can operate only on a fresh child owned by the test.
+#[cfg(test)]
 pub fn exercise_minimize(op: WindowOp) -> Result<()> {
     use windows::core::w;
     if op != WindowOp::Minimize {
@@ -545,8 +547,8 @@ pub fn exercise_minimize(op: WindowOp) -> Result<()> {
     }
     let title = format!("Defri voice fixture {}", std::process::id());
     let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-        .arg("--voice-fixture")
-        .arg(&title)
+        .args(["--exact","desktop::window::tests::window_worker"])
+        .env("DEFRI_WINDOW_TEST",&title)
         .spawn()
         .map_err(|e| e.to_string())?;
     let pid = child.id();

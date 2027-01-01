@@ -46,7 +46,7 @@ type Hardware = {
   keys: boolean[];
   timings?: { stage: string; ms: number; ok: boolean }[];
 };
-// A partial is only a veto signal. It can never authorize an action.
+// Keep negation checks separate from literal dictation.
 function spokenIntent(words: string) {
   const text = words
     .trim()
@@ -105,19 +105,10 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T> {
 function timings(rows: Hardware["timings"] = []) {
   const names: Record<string, string> = {
     capture: "Microphone",
-    queue: "Queue full",
-    caption: "Live caption",
-    finish: "Caption check",
-    recovery: "Full speech turn",
+    recovery: "Online recognition",
     cancel: "Cancellation",
-    spawn: "Speech process",
-    integrity: "Model verification",
-    write: "Audio transfer",
-    decode: "Recognition output",
     deadline: "Interface timeout",
     lost: "Microphone interrupted",
-    startup: "Speech startup",
-    speech: "Caption decoder",
     verification: "Final transcript",
     plan: "Planning",
     execute: "Action",
@@ -200,6 +191,7 @@ type Screen =
 type Entry = { title: string; detail: string; time: number };
 const defaults = {
   ready: false,
+  online: false,
   mic: false,
   window: false,
   voice: true,
@@ -293,6 +285,10 @@ function App() {
       return {
         ...defaults,
         ...stored,
+        // Offline microphone permission does not authorize cloud processing.
+        ready: typeof stored.online === "boolean" && stored.ready === true,
+        online: stored.online === true,
+        mic: typeof stored.online === "boolean" && stored.mic === true,
         allow: { ...defaults.allow, ...stored.allow },
         // Previously granted access was limited to manually attached windows.
         window: stored.instant === undefined ? false : stored.window,
@@ -307,22 +303,6 @@ function App() {
   const [screen, view] = useState<Screen>(prefs.ready ? "idle" : "setup");
   const [tab, tabTo] = useState("Voice"),
     [hw, hardware] = useState<Hardware>();
-  const [packs, setPacks] = useState<boolean[]>([]),
-    [downloading, setDownload] = useState(-1),
-    [progress, setProgress] = useState(0);
-  async function install(index: number) {
-    setDownload(index);
-    setProgress(0);
-    warn("");
-    try {
-      await invoke("install_pack", { index });
-      setPacks(await invoke<boolean[]>("pack_status"));
-    } catch (e) {
-      warn(String(e));
-    } finally {
-      setDownload(-1);
-    }
-  }
   const samples = useRef<NonNullable<Hardware["timings"]>>([]);
   const stopped = useRef(Promise.resolve());
   function sampleStage(stage: string, start: number, ok = true) {
@@ -530,7 +510,7 @@ function App() {
       stopTest();
       return;
     }
-    if (!native || !prefs.mic || !packs[0]) return;
+    if (!native || !prefs.mic || !prefs.online) return;
     invalidate();
     const now = seq.current;
     setTesting(true);
@@ -551,7 +531,7 @@ function App() {
       id.current = token;
       void invoke("prepare_speech", {
         id: token,
-        language: prefs.language,
+        online: prefs.online,
       }).catch(() => {});
       let floor = 0,
         peak = 0;
@@ -579,7 +559,7 @@ function App() {
                 id: token,
                 audio: audio(),
                 language: prefs.language,
-                first: null,
+                online: prefs.online,
               }),
               30000,
             );
@@ -635,9 +615,6 @@ function App() {
     void invoke<Hardware>("hardware")
       .then(hardware)
       .catch((e) => warn(String(e)));
-    void invoke<boolean[]>("pack_status")
-      .then((p) => setPacks(p ?? []))
-      .catch(() => {});
     const hooks = [
       listen<Checkpoint>("task", ({ payload: t }) => {
         if (t.task !== id.current) return;
@@ -645,7 +622,6 @@ function App() {
         if (t.stage === "checking") say("Checking the result");
         else if (t.stage === "acting") say("Working on step " + (t.step + 1));
       }),
-      listen<number>("download", (e) => setProgress(e.payload)),
       listen("summon", () => summon.current()),
       listen("release", () => up.current()),
       listen("halt", () => panic.current()),
@@ -660,16 +636,6 @@ function App() {
       })
       .catch((e) => warn(String(e)));
   }, [mode]);
-  useEffect(() => {
-    if (native && prefs.mic && prefs.language === "en") {
-      void invoke("stream_audio", { id: null, audio: "", end: false }).catch(
-        (e) =>
-          warn(
-            "Live captions unavailable. Final speech recognition still works.",
-          ),
-      );
-    }
-  }, [prefs.mic, prefs.language]);
   useEffect(() => {
     if (screen === "type") text.current?.focus();
     if (screen === "settings" && navigator.mediaDevices?.enumerateDevices) {
@@ -804,6 +770,7 @@ function App() {
         prompt: value,
         preview: prefs.preview,
         guide: prefs.guide,
+        online: prefs.online,
         allow: { ...prefs.allow, inspect: prefs.window, window: prefs.window },
         target: selected.current?.window ?? null,
         area,
@@ -897,14 +864,9 @@ function App() {
       warn("Enable the microphone to speak to Defri.");
       return;
     }
-    if (packs[0] === false) {
+    if (!prefs.online) {
       settings();
-      if (native)
-        void invoke<Hardware>("hardware")
-          .then(hardware)
-          .catch(() => {});
-      tabTo("Voice");
-      warn("Repair the speech model in Downloads before using voice.");
+      warn("Turn on online processing to use voice.");
       return;
     }
     if (!again) stopLoop();
@@ -914,10 +876,6 @@ function App() {
     view("listen");
     write("");
     say("Starting microphone…");
-    let pending = Promise.resolve();
-    let queued = 0;
-    const streaming = prefs.language === "en";
-    let streamFailed = false;
     try {
       const token = await beginTurn(now);
       if (now !== seq.current) return;
@@ -928,10 +886,8 @@ function App() {
       }
       void invoke("prepare_speech", {
         id: token,
-        language: prefs.language,
+        online: prefs.online,
       }).catch(() => {});
-      let partial = "";
-      const hints = new Set<string>();
       const captureStart = performance.now();
       rec.current = record({
         hold,
@@ -944,57 +900,7 @@ function App() {
             : undefined,
         device: prefs.device,
         processed: prefs.processed,
-        unfinished: () =>
-          /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch|not|don.t|never|please|do|can you|type|press|close|minimi[sz]e|maximi[sz]e)$/i.test(
-            partial,
-          ),
         meter: (v) => root.current?.style.setProperty("--level", String(v)),
-        chunk: streaming
-          ? (audio) => {
-              if (streamFailed || now !== seq.current) return;
-              // Drop delayed captions after ~1.5 seconds. Final recognition
-              // always has the separate complete PCM buffer.
-              if (queued >= 12) {
-                sampleStage("queue", captureStart, false);
-                streamFailed = true;
-                return;
-              }
-              queued++;
-              pending = pending
-                .then(async () => {
-                  if (now !== seq.current || streamFailed) return;
-                  const captionStart = performance.now();
-                  const caption = await within(
-                    invoke<string>("stream_audio", {
-                      id: token,
-                      audio,
-                      end: false,
-                    }),
-                    2400,
-                  );
-                  if (
-                    now === seq.current &&
-                    !streamFailed &&
-                    caption &&
-                    caption !== partial
-                  ) {
-                    if (!partial) sampleStage("caption", captionStart);
-                    const hint = spokenIntent(caption);
-                    if (hint) hints.add(hint);
-                    partial = caption;
-                    write(caption);
-                  }
-                })
-                .catch((e) => {
-                  if (now !== seq.current) return;
-                  sampleStage("caption", captureStart, false);
-                  streamFailed = true;
-                })
-                .finally(() => {
-                  queued--;
-                });
-            }
-          : undefined,
         done: async (audio) => {
           if (now !== seq.current) return;
           rec.current = null;
@@ -1004,55 +910,19 @@ function App() {
           say("Checking the words");
           view("waiting");
           try {
-            let first: string | null = null;
-            if (streaming && !streamFailed) {
-              try {
-                // Give live captions a short chance to flag conflicts. They
-                // cannot block full-turn recognition or approve a command.
-                const caption = await within(
-                  pending.then(async () => {
-                    if (streamFailed || now !== seq.current) return null;
-                    return invoke<{ text: string; retry: boolean }>(
-                      "stream_audio",
-                      {
-                        id: token,
-                        audio: "",
-                        end: true,
-                      },
-                    );
-                  }),
-                  420,
-                );
-                if (now !== seq.current) return;
-                if (caption?.text) {
-                  first = caption.text;
-                  write(first);
-                  const hint = spokenIntent(first);
-                  if (hint) hints.add(hint);
-                } else streamFailed = true;
-                sampleStage("finish", finishStart, !!first);
-              } catch {
-                streamFailed = true;
-                sampleStage("finish", finishStart, false);
-              }
-            }
-            if (now !== seq.current) return;
             const pcm = audio();
             const seconds = Math.min(
               15,
               Math.ceil((pcm.length * 0.75) / 32000),
             );
             const final = await within(
-              invoke<{ text: string; review: boolean; conflict: boolean }>(
-                "transcribe",
-                {
-                  id: token,
-                  audio: pcm,
-                  language: prefs.language,
-                  first,
-                },
-              ),
-              15000 + seconds * 1000,
+              invoke<{ text: string; review: boolean }>("transcribe", {
+                id: token,
+                audio: pcm,
+                language: prefs.language,
+                online: prefs.online,
+              }),
+              13000 + Math.min(seconds, 5) * 1000,
             );
             if (now !== seq.current) return;
             sampleStage("recovery", finishStart);
@@ -1067,26 +937,6 @@ function App() {
             if (!phrase.trim())
               throw Error("No final words arrived. Retry the request.");
             const finalIntent = spokenIntent(phrase);
-            if (
-              final.conflict ||
-              (finalIntent &&
-                [...hints].some(
-                  (h) =>
-                    h !== "question" &&
-                    h !== finalIntent &&
-                    !(
-                      h === "launch" &&
-                      finalIntent === "dictation" &&
-                      /^open notepad /i.test(phrase)
-                    ),
-                )) ||
-              (hints.has("negative") && finalIntent !== "negative")
-            ) {
-              write(phrase);
-              throw Error(
-                "I heard a different action at the end. Which command did you mean?",
-              );
-            }
             if (finalIntent === "negative") {
               throw Error(
                 "I heard a negative instruction. Nothing was run. Which command did you mean?",
@@ -1095,9 +945,7 @@ function App() {
             await submit(
               phrase,
               now,
-              streamFailed ||
-                final.review ||
-                (hints.has("question") && finalIntent !== "question"),
+              final.review || finalIntent === "question",
             );
           } catch (e) {
             if (now === seq.current) {
@@ -1287,16 +1135,19 @@ function App() {
           sw("voice", "Spoken replies"),
         )}
       </section>
-      {alert || (
-        <small className="privacy">
-          <LockKeyhole />
-          Voice and screen processing stay on this PC.
-        </small>
-      )}
+      {alert}
+      <small className="privacy">
+        <LockKeyhole />
+        Start Defri to share voice, AI requests and attached window data with
+        Cloudflare.
+      </small>
       <button
         className="primary wide"
         disabled={!prefs.mic || granting}
-        onClick={start}
+        onClick={() => {
+          patch({ online: true });
+          start();
+        }}
       >
         Start Defri <ArrowRight />
       </button>
@@ -1304,7 +1155,7 @@ function App() {
         className="subtle"
         disabled={granting}
         onClick={() => {
-          patch({ mic: false });
+          patch({ mic: false, online: false });
           start();
         }}
       >
@@ -1322,12 +1173,7 @@ function App() {
         {icon}
       </div>
       <div className="tabs">
-        {[
-          "Voice",
-          "Access",
-          "Display",
-          ...(packs.some((p) => !p) ? ["Downloads"] : []),
-        ].map((t) => (
+        {["Voice", "Access", "Display"].map((t) => (
           <button
             key={t}
             aria-pressed={tab === t}
@@ -1347,13 +1193,25 @@ function App() {
           <>
             <section>
               {row(
+                "Online processing",
+                "Send recordings, AI requests and selected window data to Cloudflare.",
+                <Toggle
+                  label="Online processing"
+                  value={prefs.online}
+                  onChange={(online) => {
+                    stopTest();
+                    patch({ online });
+                  }}
+                />,
+              )}
+              {row(
                 "Microphone",
                 "Release the microphone between turns.",
                 sw("mic", "Microphone"),
               )}
               {row(
                 "Speech language",
-                "English shows live captions. All languages use local recognition.",
+                "Choose the language for online recognition.",
                 <select
                   disabled={testing}
                   aria-label="Speech language"
@@ -1364,12 +1222,8 @@ function App() {
                   }}
                 >
                   <option value="en">English</option>
-                  <option disabled={!packs[0]} value="ur">
-                    اردو
-                  </option>
-                  <option disabled={!packs[0]} value="auto">
-                    Automatic
-                  </option>
+                  <option value="ur">اردو</option>
+                  <option value="auto">Automatic</option>
                 </select>,
               )}
               {row(
@@ -1399,8 +1253,11 @@ function App() {
               <section>
                 {row(
                   "Test microphone",
-                  "Check the words without running any command.",
-                  <button disabled={!packs[0]} onClick={() => void testMic()}>
+                  "Transcribe a sample online without running it.",
+                  <button
+                    disabled={!prefs.online}
+                    onClick={() => void testMic()}
+                  >
                     {testing ? "Stop test" : "Calibrate"}
                   </button>,
                 )}
@@ -1413,13 +1270,6 @@ function App() {
             )}
             <details>
               <summary>Microphone options</summary>
-              <p className="caption">
-                {!packs.length
-                  ? "Verifying local models…"
-                  : packs[0]
-                    ? "Offline speech verified"
-                    : "Speech missing or damaged. Check Downloads."}
-              </p>
               <section>
                 {row(
                   "Input device",
@@ -1535,51 +1385,6 @@ function App() {
               to stop.
             </p>
           </>
-        ) : tab === "Downloads" ? (
-          <>
-            <section>
-              {row("Live English", "Included with Defri", <Check />)}
-              {["Multilingual speech", "Guidance", "Vision"].map((label, i) => (
-                <React.Fragment key={label}>
-                  {row(
-                    label,
-                    downloading === i
-                      ? progress === 100
-                        ? "Verifying…"
-                        : progress + "% downloaded"
-                      : [
-                          "782 MiB · mukowaty · MIT",
-                          "508 MiB · Unsloth · Apache 2.0",
-                          "196 MiB · Unsloth · Apache 2.0",
-                        ][i],
-                    packs[i] ? (
-                      <Check />
-                    ) : downloading === i ? (
-                      <button onClick={() => void invoke("cancel_pack")}>
-                        Cancel
-                      </button>
-                    ) : (
-                      <button
-                        className="chip"
-                        disabled={
-                          !native ||
-                          downloading !== -1 ||
-                          (i === 2 && !packs[1])
-                        }
-                        onClick={() => void install(i)}
-                      >
-                        Add
-                      </button>
-                    ),
-                  )}
-                </React.Fragment>
-              ))}
-            </section>
-            <p className="caption">
-              Optional downloads come from Hugging Face and are verified before
-              use. Your audio and screen stay on this PC.
-            </p>
-          </>
         ) : (
           <>
             <section>
@@ -1641,7 +1446,7 @@ function App() {
             <details>
               <summary>Local performance</summary>
               <p className="caption">
-                Defri 0.8 · {prefs.language} ·{" "}
+                Defri 0.9 · {prefs.language} ·{" "}
                 {prefs.processed ? "Processed" : "Raw"} ·{" "}
                 {devices.find((d) => d.deviceId === prefs.device)?.label ||
                   "Windows default"}
@@ -1741,7 +1546,6 @@ function App() {
           <div>
             <b>{status}</b>
             {live && loop && <small>Hands-free</small>}
-            {live && !loop && draft && <small>Live preview</small>}
           </div>
           {live && <Wave active />}
           {screen === "waiting" && draft && (
@@ -1976,7 +1780,9 @@ function App() {
         {screen === "window" && (
           <>
             <p className="caption">
-              Choose a visible window. Hide private content first.
+              {prefs.online
+                ? "AI requests share selected labels and optional snapshots with Cloudflare. Hide private content."
+                : "Choose a visible window. Online processing is off."}
             </p>
             <section>
               {row(
@@ -2193,8 +1999,7 @@ function App() {
               <button
                 onClick={() => {
                   settings();
-                  if (status.includes("Downloads")) tabTo("Downloads");
-                  else if (status.includes("Window access")) tabTo("Access");
+                  if (status.includes("Window access")) tabTo("Access");
                 }}
               >
                 Settings

@@ -29,11 +29,10 @@ type Events = {
   calibrate?: (floor: number) => void;
   floor?: number;
   meter: (peak: number) => void;
-  chunk?: (audio: string) => void;
   hold: boolean;
   device: string;
   processed: boolean;
-  unfinished: () => boolean;
+  unfinished?: () => boolean;
   done: (audio: () => string) => void;
   error: (message: string) => void;
 };
@@ -45,7 +44,6 @@ export function record(events: Events): Recorder {
   let size = 0,
     voice = 0,
     quiet = 0,
-    sent = 0,
     noise = 0.002,
     lastBlock = performance.now();
   const floor: number[] = [];
@@ -107,10 +105,6 @@ export function record(events: Events): Recorder {
     if (voice < 3 || size < 3200)
       events.error("I didn’t catch that. Check the microphone and try again.");
     else {
-      if (events.chunk && size > sent) {
-        const tail = pcm.slice(sent, size);
-        events.chunk(encode(tail, tail.length));
-      }
       // Encoding is deferred until a complete recording is available.
       events.done(() => encode(pcm, size));
     }
@@ -209,18 +203,12 @@ export function record(events: Events): Recorder {
         if (
           (!finishing &&
             !events.hold &&
-            quiet >= (events.unfinished() ? 18 : 10) &&
+            quiet >= (events.unfinished?.() ? 18 : 12) &&
             voice >= 3) ||
           (!finishing && voice < 3 && size >= 160000)
         ) {
           finish();
           return;
-        }
-        // Transfer each sample once, in 128 ms blocks. No accumulating WAV.
-        if (events.chunk && size - sent >= 2048) {
-          const block = pcm.slice(sent, size);
-          sent = size;
-          events.chunk(encode(block, block.length));
         }
       };
       ctx.createMediaStreamSource(stream).connect(node);

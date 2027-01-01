@@ -27,51 +27,28 @@ async function desktop(page: Page) {
           if (cmd === "windows")
             return [{ app: "Notepad", title: "Document", id: 2, pid: 3 }];
           if (cmd === "begin") return 1;
-          if (cmd === "pack_status") return [true, true, true];
-          if (cmd === "stream_audio" && data.id && (window as any).stallStream)
-            return new Promise((resolve) =>
-              Object.assign(window, { lateStream: resolve }),
-            );
           if (cmd === "transcribe" && (window as any).stallRecognition)
             return new Promise((resolve) =>
               Object.assign(window, { lateSpeech: resolve }),
             );
-          if (cmd === "stream_audio" && data.id && (window as any).brokenWorker)
-            throw "English speech engine stopped";
-          if (cmd === "transcribe" && (window as any).brokenWorker)
-            return {
-              text: "minimize the window",
-              review: false,
-              conflict: false,
-            };
-          if (cmd === "stream_audio" && data.id && (window as any).negated) {
-            return data.end
-              ? { text: "open calculator", retry: false }
-              : "do not open calculator";
-          }
-          if (cmd === "stream_audio" && data.id && (window as any).disagree) {
-            return data.end
-              ? { text: "minimize the window", retry: false }
-              : "open you tube";
-          }
-          if (cmd === "stream_audio") {
-            const retry = !!(window as any).unclear;
-            const text = retry
-              ? "open in star gram in brave"
-              : "Open Calculator.";
-            return data.end ? { text, retry } : text;
-          }
+          if (cmd === "transcribe" && !data.online) throw "Missing consent";
+          if (cmd === "transcribe" && (window as any).lostConnection)
+            throw "Can’t reach Defri online.";
+          if (cmd === "transcribe" && (window as any).minimize)
+            return { text: "minimize the window", review: false };
+          if (cmd === "transcribe" && (window as any).negated)
+            return { text: "Do not open calculator.", review: false };
+          if (cmd === "transcribe" && (window as any).empty)
+            return { text: "", review: true };
           if (cmd === "transcribe" && (window as any).unclear)
             return {
               text: "open instagram in brave",
               review: false,
-              conflict: false,
             };
           if (cmd === "transcribe")
             return {
               text: "Open Calculator.",
               review: !!(window as any).lowConfidence,
-              conflict: !!(window as any).disagree,
             };
           if (cmd === "plan") {
             if (data.prompt === "Click File")
@@ -189,12 +166,7 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
     ),
   ).toBe(true);
   expect(await count(page, "transcribe")).toBe(1);
-  const blocks = await page.evaluate(() =>
-    (window as any).requests
-      .filter((r: any) => r.cmd === "stream_audio" && r.data.id !== null)
-      .map((r: any) => ({ end: r.data.end, bytes: atob(r.data.audio).length })),
-  );
-  expect(blocks.length).toBeGreaterThan(2);
+  expect(await count(page, "stream_audio")).toBe(0);
   // Both bursts on either side of the 450 ms pause must reach the final reader.
   const complete = await page.evaluate(
     () =>
@@ -204,15 +176,6 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
       ).length,
   );
   expect(complete).toBeGreaterThan(32000);
-  expect(blocks.reduce((total: number, b: any) => total + b.bytes, 0)).toBe(
-    complete,
-  );
-  expect(
-    blocks
-      .slice(0, -1)
-      .every((b: any) => !b.end && b.bytes > 0 && b.bytes <= 4096),
-  ).toBe(true);
-  expect(blocks.at(-1)).toEqual({ end: true, bytes: 0 });
   await expect(button(page, "Keyboard")).toBeVisible();
   expect(await count(page, "approve")).toBe(1);
 });
@@ -319,11 +282,8 @@ test("hands-free releases the microphone, speaks, rearms and stops on Escape", a
   await button(page, "Guide only").click();
   await button(page, "Hands-free").click();
   await expect
-    .poll(() => count(page, "stream_audio"), { timeout: 11000 })
-    .toBeGreaterThan(0);
-  await expect(
-    page.getByText("Open Calculator.", { exact: true }),
-  ).toBeVisible();
+    .poll(() => count(page, "transcribe"), { timeout: 11000 })
+    .toBe(1);
   await expect.poll(() => count(page, "speech")).toBe(1);
   await expect(page.getByText("Listening", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -429,20 +389,20 @@ test("a fresh review is needed for the next observed control", async ({
   ).toEqual([0, 1]);
 });
 
-test("a failed English worker retries locally once and recovered actions require review", async ({
+test("a clear spoken minimize executes once without requesting approval", async ({
   page,
 }) => {
   await desktop(page);
   await page.evaluate(() => {
-    (window as any).brokenWorker = true;
+    (window as any).minimize = true;
   });
   await page.getByRole("switch", { name: "Window access" }).click();
   await button(page, "Allow").click();
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
-  await expect(button(page, "Approve once")).toBeVisible();
+  await expect.poll(() => count(page, "approve")).toBe(1);
   expect(await count(page, "transcribe")).toBe(1);
-  expect(await count(page, "approve")).toBe(0);
+  expect(await count(page, "plan")).toBe(1);
   expect(
     await page.evaluate(
       () =>
@@ -454,7 +414,7 @@ test("a failed English worker retries locally once and recovered actions require
   ).toBeGreaterThan(6400);
 });
 
-test("an unclear launch retries the same audio and opens the resolved site without window access", async ({
+test("one transcription routes Instagram to Brave without requiring an active window", async ({
   page,
 }) => {
   await desktop(page);
@@ -471,7 +431,7 @@ test("an unclear launch retries the same audio and opens the resolved site witho
     ),
   );
   expect(turns.map((r: any) => r.cmd)).toEqual(["transcribe", "plan"]);
-  expect(turns[0].data.first).toBe("open in star gram in brave");
+  expect(turns[0].data.online).toBe(true);
   expect(turns[1].data).toMatchObject({
     prompt: "open instagram in brave",
     target: null,
@@ -495,28 +455,26 @@ test("full setup hides download management and respects manual review", async ({
   expect(await count(page, "approve")).toBe(0);
 });
 
-test("a stalled decoder releases the mic, retries once and ignores late captions", async ({
+test("a connection failure stops recording and never executes", async ({
   page,
 }) => {
   await desktop(page);
   await page.evaluate(() => {
-    Object.assign(window, { stallStream: true, brokenWorker: true });
+    (window as any).lostConnection = true;
   });
   await button(page, "Allow").click();
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
-  await expect(button(page, "Approve once")).toBeVisible({ timeout: 10000 });
-  await page.evaluate(() => (window as any).lateStream("open calculator"));
-  expect(await count(page, "transcribe")).toBe(1);
-  expect(await count(page, "plan")).toBe(1);
+  await expect(page.getByRole("alert")).toContainText("reach Defri");
   expect(await count(page, "approve")).toBe(0);
+  expect(await count(page, "plan")).toBe(0);
   expect(
     await page.evaluate(() =>
       (window as any).streams.every((s: MediaStream) => !s.active),
     ),
   ).toBe(true);
 });
-test("expired recognition keeps the caption and a fresh turn can run exactly once", async ({
+test("expired recognition stops the request and a fresh turn can run exactly once", async ({
   page,
 }) => {
   test.setTimeout(45000);
@@ -530,7 +488,7 @@ test("expired recognition keeps the caption and a fresh turn can run exactly onc
   await expect(page.getByRole("alert")).toContainText("too long", {
     timeout: 25000,
   });
-  await expect(page.getByText(/Heard.*star gram/)).toBeVisible();
+  await expect(page.getByText(/Heard/)).toHaveCount(0);
   expect(await count(page, "plan")).toBe(0);
   await page.evaluate(() => {
     Object.assign(window, { unclear: false, stallRecognition: false });
@@ -564,17 +522,15 @@ test("stopping during final recognition invalidates the result", async ({
   expect(await count(page, "approve")).toBe(0);
 });
 
-test("conflicting launch and final captions cannot move a window", async ({
-  page,
-}) => {
+test("an empty online result cannot move a window", async ({ page }) => {
   await desktop(page);
   await page.evaluate(() => {
-    (window as any).disagree = true;
+    (window as any).empty = true;
   });
   await button(page, "Allow").click();
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
-  await expect(page.getByRole("alert")).toContainText("different action");
+  await expect(page.getByRole("alert")).toContainText("No final words");
   expect(await count(page, "plan")).toBe(0);
   expect(await count(page, "approve")).toBe(0);
 });
@@ -656,7 +612,9 @@ test("microphone loss ends the turn without transcription or execution", async (
   expect(await count(page, "transcribe")).toBe(0);
 });
 
-test("a lost negation cannot turn into an instant launch", async ({ page }) => {
+test("a negative instruction cannot turn into an instant launch", async ({
+  page,
+}) => {
   await desktop(page);
   await page.evaluate(() => {
     (window as any).negated = true;
@@ -767,23 +725,45 @@ test("manual finish flushes the final samples once", async ({ page }) => {
   await button(page, "Allow").click();
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
-  await page.waitForFunction(
-    () =>
-      (window as any).requests.filter(
-        (r: any) => r.cmd === "stream_audio" && r.data.id,
-      ).length >= 5,
-  );
+  await expect(page.getByText("Listening", { exact: true })).toBeVisible();
+  await page.waitForTimeout(720);
   await button(page, "Finish speaking").click();
-  await expect.poll(() => count(page, "transcribe")).toBe(1);
-  const sizes = await page.evaluate(() => {
-    const reqs = (window as any).requests;
-    return [
-      atob(reqs.find((r: any) => r.cmd === "transcribe").data.audio).length,
-      reqs
-        .filter((r: any) => r.cmd === "stream_audio" && r.data.id)
-        .reduce((n: number, r: any) => n + atob(r.data.audio).length, 0),
-    ];
-  });
-  expect(sizes[0]).toBe(sizes[1]);
-  expect(await count(page, "approve")).toBe(1);
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  expect(await count(page, "transcribe")).toBe(1);
+  const size = await page.evaluate(
+    () =>
+      atob(
+        (window as any).requests.find((r: any) => r.cmd === "transcribe").data
+          .audio,
+      ).length,
+  );
+  expect(size).toBeGreaterThan(16000);
+  expect(size % 2).toBe(0);
+});
+test("offline permission never opts an existing user into online speech", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() =>
+    localStorage.setItem(
+      "defri2",
+      JSON.stringify({ ready: true, mic: true, instant: true }),
+    ),
+  );
+  await page.reload();
+  await expect(button(page, "Start Defri")).toBeDisabled();
+  await expect(
+    page.getByText(/attached window data with Cloudflare/),
+  ).toBeVisible();
+  await keyboard(page);
+  await typeRequest(page, "Open Calculator");
+  await expect.poll(() => count(page, "approve")).toBe(1);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as any).requests.find((r: any) => r.cmd === "plan").data.online,
+    ),
+  ).toBe(false);
+  expect(await count(page, "prepare_speech")).toBe(0);
+  expect(await count(page, "transcribe")).toBe(0);
 });
