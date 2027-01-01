@@ -3,11 +3,13 @@
 <p align="center">A Voice assistant for Windows that stays at the top of your screen.</p>
 <p align="center"><img src="docs/home.png" alt="Defri at rest"><br><img src="docs/listening.png" alt="The listening indicator and waveform"></p>
 
-## Current version · 0.8.0
+## Current version · 0.9.0
 
-Every spoken command now gets a complete reading from the bundled multilingual speech model. English live captions remain provisional. A conflicting action or lost negation stops the request, and uncertain readings need review. The selected input stays fixed during capture.
+Defri uses online speech recognition and planning. The Windows installer no longer contains AI models, Python, Vosk or local inference servers. Direct commands such as “Minimize the window” go from a single completed transcript to the Windows controller. No planner call is required for those actions.
 
-**Settings → Voice → Calibrate** runs a private microphone test. Stay quiet for one second, then speak when prompted. Compare the transcript with what you said. The test cannot run commands. It keeps only the noise level for that input and processing choice in memory after a usable test. Closing the test clears its transcript.
+**Start Defri** enables online processing. Voice recordings, including calibration samples, go to Cloudflare Workers AI. AI requests may include the control labels and optional snapshot of a window you deliberately attach. The microphone permission from 0.8 does not carry over. Select **Continue with keyboard only** to use supported direct typed commands without enabling cloud AI. Change this later under **Settings → Voice → Online processing**.
+
+**Calibrate** tests your microphone without executing a command. Stay quiet for one second, then speak when prompted. Compare the returned transcript with what you said.
 
 The bar now shows **Listening** once it receives audio. Wait for that signal before speaking. For longer pauses, enable **Hold shortcut to talk**. Releasing the shortcut collects the last audio samples before recognition begins.
 
@@ -29,11 +31,12 @@ Defri checks the window, display and named controls again when a review is appro
 
 **Queue** saves an editable request in Activity. **Pause** stops the current turn and saves a progress note. Choose the entry to edit the remaining work before resubmitting. Nothing auto-resumes. Up to 12 queued or paused requests are stored in memory separately from the last 25 results. Clear either list in Activity. Stop and Escape do not undo actions already sent.
 
-**Microphone options** in Settings → Voice lets you choose the recording device and request or disable voice processing. If live captions fail, the complete recording still reaches the local recognizer. A recovered English action requires review. The 28-second recording limit ends the turn without dispatching truncated words.
+**Microphone options** in Settings → Voice lets you choose the recording device and request or disable voice processing. A turn ends after 28 seconds without executing an incomplete recording.
 
 <details>
 <summary>Previous updates</summary>
 
+- **0.8** introduced full-recording checks, local multilingual recognition and microphone calibration.
 - **0.7** added target checks, interruptible pointer controls, verified editor input, role-specific permissions, a task queue and model integrity checks.
 - **0.6** added Windows folders, browser searches, worker deadlines, local timing summaries and a fallback speech process.
 - **0.5** added direct launches, focus recovery and checks for conflicting speech readings.
@@ -42,7 +45,7 @@ Defri checks the window, display and named controls again when a review is appro
 
 ## Install
 
-Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The full installer includes English streaming, multilingual speech, local planning and vision. Setup reuses the Microsoft WebView2 Runtime on your PC. If it is missing, setup needs internet access to download and run Microsoft’s bootstrapper silently. The WebView2 Runtime is separate from the bundled AI models. No model manager, keys or account are needed to use Defri.
+Download the **Windows x64 setup executable** from [GitHub Releases](https://github.com/NittinChughani/Defri/releases). The installer is unsigned. Close Defri before installing. To reclaim space from an old offline installation, uninstall the previous version through Windows Settings before installing 0.9. Leave personal data intact if prompted. Setup reuses WebView2 and downloads Microsoft’s bootstrapper only if necessary.
 
 ## First launch
 
@@ -86,25 +89,15 @@ Say “scroll down in the background” or “in the background click Back” fo
 | Settings | Change preferences, disable the microphone or quit. |
 | Esc during a task or Ctrl + Shift + F12 globally | Stop listening, speaking, processing and monitoring. Already sent actions cannot be undone. |
 
-Direct launches, familiar homepages, Google, GitHub and YouTube searches, search field focus, inspection, highlighting and reversible window controls run immediately when permitted. Other addresses, multi-app launches, clicks, typing, file creation and proposed model actions require review. Unsupported launch requests stop before the window planner. Defri looks in standard installation folders for browsers, VS Code, Word, Excel, PowerPoint and Spotify. For other programs, Defri looks for one exact Start menu shortcut name pointing to an executable inside a standard Programs directory. It ignores shortcuts with arguments and never sends speech to a shell. Custom locations and some Store versions may be unavailable. A successful launch indicates dispatch, not that a website loaded. **Correct** replaces a proposal by voice. Common commands skip the model. Other instructions can use the local planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. A small offline model can misinterpret a request.
+Direct launches, familiar homepages, Google, GitHub and YouTube searches, search field focus, inspection, highlighting and reversible window controls run immediately when permitted. Other addresses, multi-app launches, clicks, typing, file creation and proposed model actions require review. Unsupported launch requests stop before the window planner. Defri looks in standard installation folders for browsers, VS Code, Word, Excel, PowerPoint and Spotify. For other programs, Defri looks for one exact Start menu shortcut name pointing to an executable inside a standard Programs directory. It ignores shortcuts with arguments and never sends speech to a shell. Custom locations and some Store versions may be unavailable. A successful launch indicates dispatch, not that a website loaded. **Correct** replaces a proposal by voice. Common commands skip the planner. Other instructions can use the online planner to propose a sequence of up to four window actions or a single named control from the attached window. The planner can only choose from a numbered list. It cannot supply commands, executable names, URLs, text to type or click coordinates. Check the proposal before approving. Recognition and planning can both make mistakes.
 
 For “click View then click Zoom”, approve the first click. Defri reads the controls again and looks for a unique, enabled Zoom control before offering the next review. Each click has its own approval. A new window, changed title, ambiguous match or missing control stops the sequence. Defri cannot roll back earlier steps. Browser keystrokes, scrolling and control invocation confirm dispatch, not the resulting page content.
 
-## Speech and downloads
+## Speech and connectivity
 
-**Settings → Display → Local performance** shows local stage timings and attempt counts for capture, live captions, model verification, audio transfer and final recognition. These measurements contain no recordings or transcripts. Timing depends on your processor and available memory.
+Defri opens an anonymous online session as you begin talking. It sends one complete utterance after roughly 770 ms of quiet or when you release the shortcut. The waveform represents local audio activity. This version has no streaming captions. English, Urdu and automatic language detection are available. Most direct desktop commands use English phrasing. Spoken responses use Windows voices.
 
-The full build includes a private Python runtime, faster-whisper, and a quantized Whisper large-v3-turbo model. No separate Python or model installation is required. The CPU worker starts loading while you speak on systems with at least 1.5 GiB available. Defri keeps one worker ready for 90 seconds after use. Cancelling a running decode discards the worker and its response. A timeout cannot fall back to running a partial caption.
-
-English streams provisional captions in 128 ms blocks. Automatic finish normally waits for about 640 ms of quiet, or about 1.15 seconds after an incomplete phrase. The limit is 28 seconds. Urdu and Automatic use a full recording. Hands-free mode listens again after an answer or verified instant action. Silence, review, errors or cancellation end the loop.
-
-| Included model | Approximate size | Use |
-| --- | ---: | --- |
-| Multilingual speech | 782 MiB | Final reading for English, Urdu and Automatic. Most desktop commands use English phrasing. |
-| Guidance | 508 MiB | Plan actions and answer questions locally. |
-| Vision | 196 MiB | Add selected images to Guidance. |
-
-The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. The desktop verifies the model files again, keeps a read-only Windows handle that prevents in-place changes during use, and rejects corrupt or incomplete files. Quit Defri before updating the installation. They add about 1,485 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
+A missed connection, empty response, disconnected microphone or expired turn prevents execution. **Esc** discards a pending result. It cannot retract data already sent. **Settings → Display → Local performance** shows in-memory timing data without audio or text. Latency depends on network conditions and service load.
 
 ## Window guidance
 
@@ -114,9 +107,11 @@ With window access enabled, choose a supported visible Notepad, Calculator, Chro
 - **Watch for changes** samples a reduced copy of the selected client area twice per second for up to 90 seconds. The monitor icon shows detected changes. Monitoring keeps the selection available for follow-ups. A new question requests fresh context. The model does not run on every frame.
 - **Type Hello** targets an empty Notepad editor. **Note Intro.txt: Hello** creates and verifies a new file in a chosen folder without opening a separate app. Existing files are preserved.
 
-## Local processing
+## Privacy and availability
 
-Defri keeps the English speech model in memory and resets recognition between turns. Free-form requests launch a local inference process with a temporary authenticated loopback connection. The planner stays warm for up to 90 seconds after a reply. Cancelling during inference terminates the running helper. Quick commands skip language model loading. Defri stores preferences locally and keeps up to 25 results in memory. It does not save audio or snapshots. Websites and external apps can use the network.
+The desktop sends requests over HTTPS to the dedicated Defri Worker. Routine typed controls stay on the PC. Online planning can use the request, numbered action choices and deliberately shared window context. A selected snapshot can contain private data. Hide sensitive content first. The service code does not save audio, prompts, snapshots or responses. Its quota coordinator stores short-lived session tokens, daily address hashes and usage counters. Expired rows are removed on a new session. Cloudflare processes requests under its own policies.
+
+The hosted service has a shared daily allowance and per-network limits. If the allowance runs out, no cloud request is queued for later. Direct keyboard actions remain available. See [service notes](service/README.md) for limits and hosting.
 
 ## Verification and limits
 
@@ -124,8 +119,8 @@ See [desktop checks](docs/Verification.md) and [runtime notices](docs/Runtime.tx
 
 ## Development
 
-Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`. For a smaller distribution that downloads the speech weights before first voice use use `src-tauri/compact.json` instead. The Windows workflow packages all models and tests the installed speech worker with generated audio and a disposable window.
+Windows x64 builds use Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci`, then `npm run tauri -- dev`. Package with `npm run tauri -- build --bundles nsis`. No model preparation is required.
 
-The browser preview from `npm run dev` has no desktop access. Use `npm run build` for type checking, `npx playwright install chromium` and `npm test` for browser tests, and `cargo test --locked --manifest-path src-tauri/Cargo.toml` for Rust tests. The Windows workflow adds generated speech, live local model requests, installation checks and Windows UI Automation.
+The browser preview from `npm run dev` has no desktop access. Use `npm run build` for type checking, `npx playwright install chromium` and `npm test` for browser tests, `node --test service/*.test.mjs` for the service and `cargo test --locked --manifest-path src-tauri/Cargo.toml` for Rust. The Windows workflow adds generated speech, online inference, installation checks and Windows UI Automation.
 
 [MIT license](LICENSE) · [Runtime and model notices](docs/Runtime.txt) · [Inter](docs/Inter-LICENSE.txt)
