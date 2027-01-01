@@ -384,7 +384,7 @@ fn capture(h: HWND, area: Area) -> Result<Vec<u8>> {
         return Err("Selected region is empty.".into());
     }
     // An explicitly selected crop gets a fresh, higher-detail pass.
-    let limit=if area==Area::Whole {1440}else{2880};
+    let limit=if area==Area::Whole {1280}else{1600};
     let step = ((w.max(hgt) + limit-1) / limit) as usize;
     let mut rgb = Vec::new();
     for row in bytes
@@ -811,7 +811,7 @@ fn normalized(s: &str) -> String {
 }
 
 #[cfg(test)]
-static DESKTOP_TEST:std::sync::Mutex<()>=std::sync::Mutex::new(());
+pub(crate) static DESKTOP_TEST:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;

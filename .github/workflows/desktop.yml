@@ -22,20 +22,19 @@ jobs:
         with:
           workspaces: src-tauri
           cache-on-failure: true
-      - name: Assemble offline engines
-        run: python scripts/runtime.py
       - name: Generate a voice test
         shell: powershell
         env:
           DEFRI_TEST_WAV: ${{ runner.temp }}/voice.wav
         run: ./tests/speech.ps1
       - run: npm run build
-      - name: Check desktop and run bundled models
+      - name: Check desktop and synthetic voice commands
         env:
           DEFRI_TEST_WAV: ${{ runner.temp }}/voice.wav
-        run: cargo test --locked --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
-      - name: Build the all-in-one setup
-        run: npm run tauri -- build --bundles nsis --config src-tauri/production.json
+          DEFRI_ONLINE_CHECK: "1"
+        run: cargo test --locked --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml -- --nocapture
+      - name: Build lightweight setup
+        run: npm run tauri -- build --bundles nsis
       - name: Install and check Defri
         shell: powershell
         run: ./tests/windows.ps1
@@ -57,4 +56,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
+      - run: node --test service/*.test.mjs
       - run: npm test

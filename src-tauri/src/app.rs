@@ -2,7 +2,7 @@ use crate::{
     core::{Action, Gate, Permissions, Result, WindowOp},
     desktop::{self, Target},
 };
-use crate::{model, packs, stream::Worker, controller::{Task, Status, effect}};
+use crate::{model, controller::{Task, Status, effect}};
 use crate::desktop::proof;
 
 use serde_json::{json, Value};
@@ -45,9 +45,6 @@ struct Session {
     timings: Mutex<Timings>,
     recent: Mutex<Option<RecentScroll>>,
     active: Mutex<Option<Target>>,
-    decoder: Mutex<Option<Worker>>,
-    downloading: AtomicBool,
-    cancel_download: AtomicBool,
     inference: Mutex<Option<tokio::task::AbortHandle>>,
     pending: Mutex<Option<Pending>>,
     keys: Mutex<[bool; 2]>,
@@ -72,7 +69,6 @@ fn begin(state: State<Session>, window: Option<bool>) -> u64 {
     } else {
         None
     };
-    // Decoder resets on the next turn ID. Never block the UI on a pipe.
     if let Some(inference) = task.take() {
         if !inference.is_finished() {
             let start=std::time::Instant::now();
@@ -123,9 +119,6 @@ async fn position(win: tauri::WebviewWindow, mode: String) -> Result<()> {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn root(app: &AppHandle) -> Result<std::path::PathBuf> {
-    Ok(app.path().resource_dir().map_err(err)?.join("runtime"))
-}
 #[tauri::command]
 fn quit(app: AppHandle) {
     stop(app.state());
@@ -145,99 +138,14 @@ async fn speech(app: AppHandle, id: u64, text: String, rate: i32) -> Result<()> 
     .map_err(err)?
 }
 #[tauri::command]
-async fn stream_audio(app: AppHandle, id: Option<u64>, audio: String, end: bool) -> Result<Value> {
-    if audio.len() > 12000 {
-        return Err("Audio block too large.".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Session>();
-        let mut lock = state.decoder.lock().unwrap();
-        if let Some(token) = id {
-            state.gate.check(token)?;
-        }
-        if lock.is_none() {
-            let start = std::time::Instant::now();
-            let worker = Worker::start_checked(&root(&app)?,||id.map_or(Ok(()),|token|state.gate.check(token)));
-            state.timings.lock().unwrap().record("startup", start.elapsed(), worker.is_ok());
-            *lock = Some(worker?);
-        }
-        let Some(token) = id else {
-            return Ok(Value::Null);
-        };
-        state.gate.check(token)?;
-
-        let engine = lock.as_mut().unwrap();
-        let start = std::time::Instant::now();
-        let result = engine.push_checked(token, audio, end, || state.gate.check(token)).map(|text| {
-            if end {
-                let retry = crate::route::Request::new(&text).needs_second_pass(engine.uncertain);
-                json!({"text":text,"retry":retry})
-            } else {
-                Value::String(text)
-            }
-        });
-        if end || result.is_err() {
-            state
-                .timings
-                .lock()
-                .unwrap()
-                .record("speech", start.elapsed(), result.is_ok());
-        }
-        if result.as_ref().is_err_and(|e| !e.contains("didn’t catch")) {
-            lock.take();
-        }
-        state.gate.check(token)?;
-        result
-    })
-    .await
-    .map_err(err)?
-}
-#[tauri::command]
-async fn pack_status(app: AppHandle) -> Result<[bool; 3]> {
-    let path=root(&app)?;
-    tauri::async_runtime::spawn_blocking(move || packs::installed(&path)).await.map_err(err)
-}
-async fn ready(app:&AppHandle,index:usize)->Result<()> {
-    let path=root(app)?;
-    let start=std::time::Instant::now();
-    let result=tauri::async_runtime::spawn_blocking(move||packs::require(&path,index)).await.map_err(err)?;
-    app.state::<Session>().timings.lock().unwrap().record("integrity",start.elapsed(),result.is_ok());
-    result
-}
-#[tauri::command]
-fn cancel_pack(state: State<Session>) {
-    state.cancel_download.store(true, Ordering::Release);
-}
-#[tauri::command]
-async fn install_pack(app: AppHandle, index: usize) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = root(&app)?;
-        let s = app.state::<Session>();
-        if s.downloading.swap(true, Ordering::AcqRel) {
-            return Err("Download in progress.".into());
-        }
-        s.cancel_download.store(false, Ordering::Release);
-        let result = packs::install(&app, &path, index, &s.cancel_download);
-        s.downloading.store(false, Ordering::Release);
-        result
-    })
-    .await
-    .map_err(err)?
-}
-#[tauri::command]
-async fn prepare_speech(app: AppHandle, id: u64, language: String) -> Result<()> {
+async fn prepare_speech(app: AppHandle, id:u64, online:bool) -> Result<()> {
     app.state::<Session>().gate.check(id)?;
-    ready(&app,0).await?;
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    if sys.available_memory() < 1536 * 1024 * 1024 { return Ok(()); }
-    app.state::<Session>().gate.check(id)?;
-    model::prepare(root(&app)?, language).await
+    if !online {return Err("Enable online processing in Voice.".into());}
+    model::prepare().await.map(|_|())
 }
 #[tauri::command]
-async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, first: Option<String>) -> Result<Value> {
-    app.state::<Session>().gate.check(id)?;
-    ready(&app,0).await?;
+async fn transcribe(app: AppHandle, id:u64, audio:String, language:String, online:bool)->Result<Value>{
+    if !online {return Err("Enable online processing in Voice.".into());}
     let state = app.state::<Session>();
     let task = {
         let mut current = state.inference.lock().unwrap();
@@ -245,7 +153,7 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
         if let Some(prev) = current.take() {
             prev.abort()
         }
-        let task = tauri::async_runtime::spawn(model::transcribe(root(&app)?, audio, language));
+        let task = tauri::async_runtime::spawn(model::transcribe(audio, language));
         *current = Some(task.inner().abort_handle());
         task
     };
@@ -257,12 +165,7 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
         current.take();
     }
     state.timings.lock().unwrap().record("verification", started.elapsed(), result.is_ok());
-    let final_words=result?;
-    use crate::route::{compare_caption,CaptionCheck};
-    let check=first.as_deref().map(|caption|compare_caption(caption,&final_words.text));
-    Ok(json!({"text":final_words.text,
-        "review":final_words.review || check==Some(CaptionCheck::Review),
-        "conflict":check==Some(CaptionCheck::Conflict)}))
+    result
 }
 #[tauri::command]
 async fn sample(target: Target, area: desktop::Area) -> Result<String> {
@@ -346,7 +249,7 @@ async fn reticle(app: AppHandle, id: u64, target: Target, label: String) -> Resu
 #[tauri::command]
 async fn hardware(state: State<'_, Session>, clear:Option<bool>) -> Result<Value> {
     let clear=clear.unwrap_or(false);
-    let mut samples=model::stages(clear);
+    let mut samples:Vec<Value>=Vec::new();
     {
         let mut data=state.timings.lock().unwrap();
         if clear {data.0.clear();}
@@ -373,6 +276,7 @@ async fn plan(
     image: bool,
     area: desktop::Area,
     guide: bool,
+    online: bool,
     preview:Option<bool>,
     win:tauri::WebviewWindow,
 ) -> Result<Value> {
@@ -418,7 +322,7 @@ async fn plan(
         action.validate()?;
         if !request.advisory()
             && (!image || area == desktop::Area::Whole)
-            && ready(&app,1).await.is_ok()
+            && online
         {
             let handle = app.clone();
             let (labels, _) = tauri::async_runtime::spawn_blocking(move || {
@@ -458,8 +362,7 @@ async fn plan(
     let steps = if let Some(steps) = direct.filter(|_| !guide) {
         steps
     } else {
-        ready(&app,1).await?;
-        if image {ready(&app,2).await?;}
+        if !online {return Err("This request needs online processing. Enable it in Settings → Voice.".into());}
         session.gate.check(id)?;
         // Content is read only from a window attached by the user. Prefer
         // accessibility and never send OCR text as a clickable control.
@@ -487,9 +390,8 @@ async fn plan(
         let task = {
             let mut current = session.inference.lock().unwrap();
             session.gate.check(id)?;
-            let path = root(&app)?;
             let handle = tauri::async_runtime::spawn(async move {
-                let answer = model::run(path, prompt, labels, pixels, menu.as_ref()).await?;
+                let answer = model::run(prompt, labels, pixels, menu.as_ref()).await?;
                 match (&menu, &answer) {
                     (Some(options), Action::Answer { text }) => options.parse(text),
                     _ => Ok(vec![answer]),
@@ -875,10 +777,6 @@ pub fn run() {
             sample,
             plan,
             approve,
-            stream_audio,
-            pack_status,
-            install_pack,
-            cancel_pack,
             quit
             ];
             move |request:tauri::ipc::Invoke<tauri::Wry>| {
