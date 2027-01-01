@@ -1,0 +1,59 @@
+name: Publish Defri 0.9.0
+on:
+  push:
+    branches: [publish-online]
+permissions:
+  actions: read
+  contents: write
+concurrency: defri090
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: NittinChughani/Defri
+      TARGET: 22b3ebedf35030f94c656a3622939b6c675c4fb6
+      FILE: Defri_0.9.0_x64-setup.exe
+      TAG: v0.9.0
+    steps:
+      - name: Check tested build before release
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/actions/runs/53189091270 --jq .conclusion)" = success
+          test "$(gh api repos/$GH_REPO/git/commits/$TARGET --jq .tree.sha)" = "$(gh api repos/$GH_REPO/git/commits/74bd71b112c27e3852dd22d8a7ebd509d80c528e --jq .tree.sha)"
+          gh api repos/$GH_REPO/actions/artifacts/18421842620/zip > setup.zip
+          echo '02acee2af00421c0c8f23c1ad1dbe1f9a3af425174b652af80796353682642e8  setup.zip' | sha256sum -c -
+          unzip -p setup.zip "$FILE" > "$FILE"
+          test "$(stat -c %s "$FILE")" = 3290784
+          sha256sum "$FILE" | tee SHA256SUMS.txt
+      - name: Upload the Windows setup and verify its digest
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          ## Defri Online for Windows x64
+
+          Download **Defri_0.9.0_x64-setup.exe**. Close Defri first. If upgrading from 0.8, uninstall the old version through Windows Settings to reclaim space from old models. The installer is unsigned and reuses Microsoft WebView2.
+
+          ## What changed
+
+          - Removed bundled speech, vision and planning models and the Python runtime.
+          - Voice now requires internet. Defri sends a complete recording after you finish speaking. The waveform shows microphone activity. There are no partial captions.
+          - Routine commands run through the Windows controller after transcription. AI plans still require review.
+          - Esc cancels a pending turn. Interrupted recordings and empty responses never trigger commands.
+
+          ## Before you start
+
+          Choose **Start Defri** to enable Cloudflare Workers AI. Recordings, including calibration samples, are processed online. AI requests can include deliberately attached window labels and optional snapshots. Hide private information before sharing. Select **Continue with keyboard only** for direct typed controls without online processing. You can change this in **Settings → Voice**.
+
+          The shared service has usage limits. Response times and speech accuracy depend on your connection and microphone. [See verification results](https://github.com/NittinChughani/Defri/actions/runs/53189091270).
+          NOTES
+          gh release create "$TAG" --target "$TARGET" --title "Defri 0.9.0 · Online" --notes-file notes.md --draft
+          gh release upload "$TAG" "$FILE" SHA256SUMS.txt
+          digest="sha256:$(cut -d ' ' -f1 SHA256SUMS.txt)"
+          gh release view "$TAG" --json isDraft,targetCommitish,assets | jq -e --arg target "$TARGET" --arg file "$FILE" '.isDraft and .targetCommitish == $target and (.assets|length==2) and any(.assets[]; .name==$file and .state=="uploaded" and .size==3290784)'
+          gh release edit "$TAG" --draft=false --latest
+          test "$(gh api repos/$GH_REPO/git/ref/tags/$TAG --jq .object.sha)" = "$TARGET"
+          gh api repos/$GH_REPO/releases/latest > result.json
+          jq -e --arg tag "$TAG" --arg file "$FILE" --arg digest "$digest" '.tag_name==$tag and any(.assets[]; .name==$file and .digest==$digest and .size==3290784)' result.json
+          jq -r '.html_url, (.assets[] | [.browser_download_url,.size,.digest] | @tsv)' result.json
