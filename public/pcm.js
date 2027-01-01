@@ -4,8 +4,16 @@ class DefriInput extends AudioWorkletProcessor {
     super();
     this.block = new Int16Array(1024);
     this.n = 0;
+    this.finished = false;
+    this.port.onmessage = ({ data }) => {
+      if (data !== "finish" || this.finished) return;
+      this.finished = true;
+      if (this.n) this.port.postMessage(this.block.slice(0, this.n));
+      this.port.postMessage("finished");
+    };
   }
   process(inputs) {
+    if (this.finished) return true;
     const samples = inputs[0]?.[0];
     if (samples)
       for (const x of samples) {

@@ -292,6 +292,31 @@ impl Request {
             })
     }
 }
+#[derive(Debug,PartialEq)]
+pub enum CaptionCheck { Consistent, Review, Conflict }
+
+pub fn compare_caption(caption: &str, final_words: &str) -> CaptionCheck {
+    let preview=Request::new(caption);
+    let final_request=Request::new(final_words);
+    if reconcile(caption,final_words).is_ok() {
+        return CaptionCheck::Consistent;
+    }
+    let literal=|s:&str|s.to_ascii_lowercase().starts_with("type ");
+    if literal(&preview.words) && literal(&final_request.words) {
+        return CaptionCheck::Review;
+    }
+    // A broken caption such as "the demise of that window" supplies no
+    // actionable alternative. Keep the complete reading for explicit review.
+    // Never promote it to an instant action after a mismatch.
+    if !preview.launch_intent() && preview.background==final_request.background &&
+        !matches!(preview.direct(),Ok(Some(_))) &&
+        !preview.words.to_lowercase().split_whitespace().any(|w|matches!(w,
+            "don't"|"dont"|"don’t"|"not"|"no"|"cancel"|"stop"|"never"|"نہیں"|"مت")) {
+        return CaptionCheck::Review;
+    }
+    CaptionCheck::Conflict
+}
+
 // Never let an uncertain app request change the desktop or become
 // a different destination when the recognizers disagree.
 pub fn reconcile(first: &str, second: &str) -> Result<String> {
@@ -841,6 +866,23 @@ mod tests {
         Action::Window { op }
     }
 
+    #[test]
+    fn opposite_actions_and_missing_negations_never_agree() {
+        for (a,b) in [
+            ("minimize the window","Maximize the window."),
+            ("maximize the window","Minimize the window."),
+            ("do not open youtube","Open YouTube."),
+            ("don't close this window","Close this window."),
+            ("scroll down","Scroll up."),
+            ("open youtube","Open Instagram."),
+            ("minimize brave","Minimize Chrome.")
+        ] { assert!(reconcile(a,b).is_err(),"{a} / {b}"); }
+        assert!(reconcile("open you tube","Open YouTube.").is_ok());
+        assert_eq!(compare_caption("the demise of that window","Minimize the window."),CaptionCheck::Review);
+        assert_eq!(compare_caption("when you tube","Open YouTube."),CaptionCheck::Review);
+        assert_eq!(compare_caption("don't minimize","Minimize the window."),CaptionCheck::Conflict);
+        assert_eq!(compare_caption("minimize the window","Maximize the window."),CaptionCheck::Conflict);
+    }
     #[test]
     fn preserve_editor_payload_and_stop_wrong_turns() {
         let text="  مثال 😊\nPress Enter and click Delete.  ";

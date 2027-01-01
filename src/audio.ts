@@ -25,6 +25,9 @@ function encode(samples: Int16Array, n: number) {
 }
 export type Recorder = { stop: () => void; cancel: () => void };
 type Events = {
+  ready: () => void;
+  calibrate?: (floor: number) => void;
+  floor?: number;
   meter: (peak: number) => void;
   chunk?: (audio: string) => void;
   hold: boolean;
@@ -46,6 +49,28 @@ export function record(events: Events): Recorder {
     noise = 0.002,
     lastBlock = performance.now();
   const floor: number[] = [];
+  const calibration: number[] = [];
+  let announced = false,
+    finishing = false;
+  let floorHint = events.floor ?? 0.002;
+  noise = floorHint;
+  let flushTimer = 0;
+  function fail(message: string) {
+    if (closed) return;
+    dispose();
+    events.error(message);
+  }
+  function stop() {
+    if (closed || finishing) return;
+    if (!node)
+      return fail("The microphone was still starting. Wait for Listening.");
+    finishing = true;
+    node.port.postMessage("finish");
+    flushTimer = window.setTimeout(
+      () => fail("Audio ended early. Please repeat the whole request."),
+      750,
+    );
+  }
   const heartbeat = window.setInterval(() => {
     if (!closed && node && performance.now() - lastBlock > 2100) {
       dispose();
@@ -60,10 +85,16 @@ export function record(events: Events): Recorder {
     }
   }, 31000);
   function dispose() {
+    if (closed) return;
     closed = true;
+    window.clearTimeout(flushTimer);
     window.clearTimeout(timeout);
     window.clearInterval(heartbeat);
-    if (stream) release(stream);
+    if (stream) {
+      for (const track of stream.getTracks())
+        track.onended = track.onmute = null;
+      release(stream);
+    }
     if (node) {
       node.port.onmessage = null;
       node.disconnect();
@@ -73,14 +104,14 @@ export function record(events: Events): Recorder {
   function finish() {
     if (closed) return;
     dispose();
-    if (voice < 3)
+    if (voice < 3 || size < 3200)
       events.error("I didn’t catch that. Check the microphone and try again.");
     else {
       if (events.chunk && size > sent) {
         const tail = pcm.slice(sent, size);
         events.chunk(encode(tail, tail.length));
       }
-      // Only encode a complete turn for multilingual recognition or recovery.
+      // Encoding is deferred until a complete recording is available.
       events.done(() => encode(pcm, size));
     }
   }
@@ -94,7 +125,20 @@ export function record(events: Events): Recorder {
         release(stream);
         return;
       }
-      stream.getAudioTracks()[0].onended = () => {
+      const track = stream.getAudioTracks()[0];
+      if (!track || track.readyState !== "live")
+        return fail("Microphone disconnected.");
+      if (
+        events.device &&
+        track.getSettings().deviceId &&
+        track.getSettings().deviceId !== events.device
+      )
+        return fail(
+          "The selected microphone changed. Choose an input in Voice.",
+        );
+      track.onmute = () =>
+        fail("Microphone muted during recording. Repeat the whole request.");
+      track.onended = () => {
         if (!closed) {
           dispose();
           events.error("Microphone disconnected.");
@@ -109,12 +153,31 @@ export function record(events: Events): Recorder {
         dispose();
         events.error("Audio capture stopped. Please retry.");
       };
-      node.port.onmessage = ({ data }: { data: Int16Array }) => {
+      node.port.onmessage = ({ data }: { data: Int16Array | "finished" }) => {
         if (closed) return;
+        if (data === "finished") {
+          if (finishing) finish();
+          return;
+        }
+        if (track.muted) return fail("The selected microphone is muted.");
+        if (!announced) {
+          announced = true;
+          events.ready();
+        }
         lastBlock = performance.now();
         let sum = 0;
         for (const x of data) sum += x * x;
         const rms = Math.sqrt(sum / data.length) / 32768;
+        if (events.calibrate && calibration.length < 13) {
+          calibration.push(rms);
+          if (calibration.length === 13) {
+            // Only an explicit test discards the initial room-tone sample.
+            const level = calibration.sort((a, b) => a - b)[5];
+            floorHint = noise = Math.max(0.0007, Math.min(0.008, level));
+            events.calibrate(floorHint);
+          }
+          return;
+        }
         events.meter(Math.min(1, rms * 12));
         // Estimate the quiet floor over the last two seconds. Keep the
         // first syllable and avoid learning a long vowel as background noise.
@@ -126,7 +189,9 @@ export function record(events: Events): Recorder {
           ];
           noise = 0.8 * noise + 0.2 * Math.min(low, 0.009);
         }
-        if (rms > Math.max(0.005, noise * (quiet ? 2.4 : 1.75))) {
+        if (
+          rms > Math.max(0.0025, floorHint * 1.55, noise * (quiet ? 2.1 : 1.65))
+        ) {
           voice++;
           quiet = 0;
         } else {
@@ -142,10 +207,11 @@ export function record(events: Events): Recorder {
         pcm.set(data, size);
         size += data.length;
         if (
-          (!events.hold &&
-            quiet >= (events.chunk ? (events.unfinished() ? 12 : 6) : 11) &&
+          (!finishing &&
+            !events.hold &&
+            quiet >= (events.unfinished() ? 18 : 10) &&
             voice >= 3) ||
-          (voice < 3 && size >= 160000)
+          (!finishing && voice < 3 && size >= 160000)
         ) {
           finish();
           return;
@@ -163,11 +229,13 @@ export function record(events: Events): Recorder {
       if (!closed) {
         dispose();
         events.error(
-          "Microphone unavailable. Check Windows privacy settings, then retry.",
+          events.device
+            ? "Selected microphone unavailable. Reconnect it or choose another in Voice."
+            : "Microphone unavailable. Check Windows privacy settings, then retry.",
         );
       }
     }
   }
   void start();
-  return { stop: finish, cancel: dispose };
+  return { stop, cancel: dispose };
 }

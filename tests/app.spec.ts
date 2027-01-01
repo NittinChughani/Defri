@@ -39,7 +39,11 @@ async function desktop(page: Page) {
           if (cmd === "stream_audio" && data.id && (window as any).brokenWorker)
             throw "English speech engine stopped";
           if (cmd === "transcribe" && (window as any).brokenWorker)
-            return "minimize the window";
+            return {
+              text: "minimize the window",
+              review: false,
+              conflict: false,
+            };
           if (cmd === "stream_audio" && data.id && (window as any).negated) {
             return data.end
               ? { text: "open calculator", retry: false }
@@ -58,8 +62,17 @@ async function desktop(page: Page) {
             return data.end ? { text, retry } : text;
           }
           if (cmd === "transcribe" && (window as any).unclear)
-            return "open instagram in brave";
-          if (cmd === "transcribe") throw Error("Unnecessary full turn");
+            return {
+              text: "open instagram in brave",
+              review: false,
+              conflict: false,
+            };
+          if (cmd === "transcribe")
+            return {
+              text: "Open Calculator.",
+              review: !!(window as any).lowConfidence,
+              conflict: !!(window as any).disagree,
+            };
           if (cmd === "plan") {
             if (data.prompt === "Click File")
               throw "Several controls match. Which one did you mean?";
@@ -175,13 +188,25 @@ test("real Web Audio capture with synthetic mic releases on pause and proposes a
       (window as any).streams.every((s: MediaStream) => !s.active),
     ),
   ).toBe(true);
-  expect(await count(page, "transcribe")).toBe(0);
+  expect(await count(page, "transcribe")).toBe(1);
   const blocks = await page.evaluate(() =>
     (window as any).requests
       .filter((r: any) => r.cmd === "stream_audio" && r.data.id !== null)
       .map((r: any) => ({ end: r.data.end, bytes: atob(r.data.audio).length })),
   );
   expect(blocks.length).toBeGreaterThan(2);
+  // Both bursts on either side of the 450 ms pause must reach the final reader.
+  const complete = await page.evaluate(
+    () =>
+      atob(
+        (window as any).requests.find((r: any) => r.cmd === "transcribe").data
+          .audio,
+      ).length,
+  );
+  expect(complete).toBeGreaterThan(32000);
+  expect(blocks.reduce((total: number, b: any) => total + b.bytes, 0)).toBe(
+    complete,
+  );
   expect(
     blocks
       .slice(0, -1)
@@ -494,6 +519,7 @@ test("a stalled decoder releases the mic, retries once and ignores late captions
 test("expired recognition keeps the caption and a fresh turn can run exactly once", async ({
   page,
 }) => {
+  test.setTimeout(45000);
   await desktop(page);
   await page.evaluate(() => {
     Object.assign(window, { unclear: true, stallRecognition: true });
@@ -502,7 +528,7 @@ test("expired recognition keeps the caption and a fresh turn can run exactly onc
   await button(page, "Start Defri").click();
   await button(page, "Talk to Defri").click();
   await expect(page.getByRole("alert")).toContainText("too long", {
-    timeout: 22000,
+    timeout: 25000,
   });
   await expect(page.getByText(/Heard.*star gram/)).toBeVisible();
   expect(await count(page, "plan")).toBe(0);
@@ -665,4 +691,99 @@ test("clarification keeps the original attachment and asks for a fresh review", 
   expect(last.target).toMatchObject({ id: 2, pid: 3 });
   expect(last.image).toBe(false);
   expect(await count(page, "approve")).toBe(0);
+});
+
+test("a low-confidence final reading cannot use instant actions", async ({
+  page,
+}) => {
+  await desktop(page);
+  await page.evaluate(() => {
+    (window as any).lowConfidence = true;
+  });
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(button(page, "Approve once")).toBeVisible({ timeout: 9000 });
+  expect(await count(page, "transcribe")).toBe(1);
+  expect(await count(page, "approve")).toBe(0);
+});
+test("calibration can recognize a command without planning or running it", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Settings").click();
+  await button(page, "Calibrate").click();
+  await expect(page.getByRole("status")).toContainText("Open Calculator.", {
+    timeout: 12000,
+  });
+  expect(await count(page, "plan")).toBe(0);
+  expect(await count(page, "approve")).toBe(0);
+  expect(
+    await page.evaluate(() =>
+      (window as any).streams.every((s: MediaStream) => !s.active),
+    ),
+  ).toBe(true);
+});
+test("leaving calibration stops capture and discards the sample", async ({
+  page,
+}) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Settings").click();
+  await button(page, "Calibrate").click();
+  await expect(page.getByRole("status")).toContainText(/Stay quiet|Speak now/);
+  await button(page, "Access").click();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).streams.every((s: MediaStream) => !s.active),
+      ),
+    )
+    .toBe(true);
+  expect(await count(page, "transcribe")).toBe(0);
+  expect(await count(page, "plan")).toBe(0);
+});
+
+test("muting mid-sentence discards the entire turn", async ({ page }) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await expect(page.getByText("Listening", { exact: true })).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).streams[1]
+      .getAudioTracks()[0]
+      .dispatchEvent(new Event("mute")),
+  );
+  await expect(page.getByRole("alert")).toContainText("muted");
+  expect(await count(page, "transcribe")).toBe(0);
+  expect(await count(page, "plan")).toBe(0);
+});
+test("manual finish flushes the final samples once", async ({ page }) => {
+  await desktop(page);
+  await button(page, "Allow").click();
+  await button(page, "Start Defri").click();
+  await button(page, "Talk to Defri").click();
+  await page.waitForFunction(
+    () =>
+      (window as any).requests.filter(
+        (r: any) => r.cmd === "stream_audio" && r.data.id,
+      ).length >= 5,
+  );
+  await button(page, "Finish speaking").click();
+  await expect.poll(() => count(page, "transcribe")).toBe(1);
+  const sizes = await page.evaluate(() => {
+    const reqs = (window as any).requests;
+    return [
+      atob(reqs.find((r: any) => r.cmd === "transcribe").data.audio).length,
+      reqs
+        .filter((r: any) => r.cmd === "stream_audio" && r.data.id)
+        .reduce((n: number, r: any) => n + atob(r.data.audio).length, 0),
+    ];
+  });
+  expect(sizes[0]).toBe(sizes[1]);
+  expect(await count(page, "approve")).toBe(1);
 });

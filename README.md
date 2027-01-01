@@ -3,7 +3,15 @@
 <p align="center">A Voice assistant for Windows that stays at the top of your screen.</p>
 <p align="center"><img src="docs/home.png" alt="Defri at rest"><br><img src="docs/listening.png" alt="The listening indicator and waveform"></p>
 
-## Current version · 0.7.0
+## Current version · 0.8.0
+
+Every spoken command now gets a complete reading from the bundled multilingual speech model. English live captions remain provisional. A conflicting action or lost negation stops the request, and uncertain readings need review. The selected input stays fixed during capture.
+
+**Settings → Voice → Calibrate** runs a private microphone test. Stay quiet for one second, then speak when prompted. Compare the transcript with what you said. The test cannot run commands. It keeps only the noise level for that input and processing choice in memory after a usable test. Closing the test clears its transcript.
+
+The bar now shows **Listening** once it receives audio. Wait for that signal before speaking. For longer pauses, enable **Hold shortcut to talk**. Releasing the shortcut collects the last audio samples before recognition begins.
+
+### Desktop controls
 
 Defri checks the window, display and named controls again when a review is approved. It checks supported destinations and editor contents after dispatch. An eye on the receipt means that the result needs checking. The bar keeps the result under **Activity**.
 
@@ -21,11 +29,12 @@ Defri checks the window, display and named controls again when a review is appro
 
 **Queue** saves an editable request in Activity. **Pause** stops the current turn and saves a progress note. Choose the entry to edit the remaining work before resubmitting. Nothing auto-resumes. Up to 12 queued or paused requests are stored in memory separately from the last 25 results. Clear either list in Activity. Stop and Escape do not undo actions already sent.
 
-**Microphone options** in Settings → Voice lets you choose the recording device and request or disable voice processing. On a streaming failure, a short English recording can be replayed once through the live decoder before multilingual fallback. Recovery requires review. The 28-second recording limit ends the turn without dispatching truncated words.
+**Microphone options** in Settings → Voice lets you choose the recording device and request or disable voice processing. If live captions fail, the complete recording still reaches the local recognizer. A recovered English action requires review. The 28-second recording limit ends the turn without dispatching truncated words.
 
 <details>
 <summary>Previous updates</summary>
 
+- **0.7** added target checks, interruptible pointer controls, verified editor input, role-specific permissions, a task queue and model integrity checks.
 - **0.6** added Windows folders, browser searches, worker deadlines, local timing summaries and a fallback speech process.
 - **0.5** added direct launches, focus recovery and checks for conflicting speech readings.
 
@@ -83,19 +92,19 @@ For “click View then click Zoom”, approve the first click. Defri reads the c
 
 ## Speech and downloads
 
-**Settings → Display → Local performance** summarizes bounded in-memory stage measurements, including median and p95 for successful samples and counts for attempted stages. These numbers are in memory and contain no audio or transcript. Speech finalization excludes recording time. Verification measures the wait for the second reading and comparison. On systems with at least 1.5 GiB available, Defri starts loading the fallback recognizer while you speak. One unused process stays ready for up to 40 seconds after the latest voice request. Each recording gets its own process and is never reused. Reopen Settings to refresh.
+**Settings → Display → Local performance** shows local stage timings and attempt counts for capture, live captions, model verification, audio transfer and final recognition. These measurements contain no recordings or transcripts. Timing depends on your processor and available memory.
 
-The English worker has an eight-second startup limit and two-second block deadline. If audio falls behind, Defri stops queueing blocks and retains one recording for a bounded recovery attempt. The second pass has a duration-dependent 7–22 second processing limit. Retry starts a new turn. A late result cannot approve an old task. Common mixed-language instructions include “YouTube kholo” and “ری سائیکل بن کھولو” with automatic or Urdu recognition.
+The full build includes a private Python runtime, faster-whisper, and a quantized Whisper large-v3-turbo model. No separate Python or model installation is required. The CPU worker starts loading while you speak on systems with at least 1.5 GiB available. Defri keeps one worker ready for 90 seconds after use. Cancelling a running decode discards the worker and its response. A timeout cannot fall back to running a partial caption.
 
-English streams to a local recognizer in 128 ms blocks. Partial captions are provisional. Defri waits for a pause of about 384 ms (longer after incomplete phrases) or a manual finish before acting. Hold mode waits for key release. A turn lasts up to 28 seconds. Uncertain words and unmatched instructions can trigger a second local recognition pass. Conflicting recognized commands stop before execution. If the streaming worker fails, the full build retries the same turn locally with the multilingual model. Actions recovered from worker failure require review. Hands-free mode automatically listens again after an answer or instant action. The microphone is released between turns. Silence, review, errors or cancellation end the loop.
+English streams provisional captions in 128 ms blocks. Automatic finish normally waits for about 640 ms of quiet, or about 1.15 seconds after an incomplete phrase. The limit is 28 seconds. Urdu and Automatic use a full recording. Hands-free mode listens again after an answer or verified instant action. Silence, review, errors or cancellation end the loop.
 
 | Included model | Approximate size | Use |
 | --- | ---: | --- |
-| Multilingual speech | 181 MiB | Urdu or automatic language detection. Processes a complete turn and can take longer. Most commands use English phrasing. |
+| Multilingual speech | 782 MiB | Final reading for English, Urdu and Automatic. Most desktop commands use English phrasing. |
 | Guidance | 508 MiB | Plan actions and answer questions locally. |
 | Vision | 196 MiB | Add selected images to Guidance. |
 
-The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. The desktop verifies the model files again, keeps a read-only Windows handle that prevents in-place changes during use, and rejects corrupt or incomplete files. Quit Defri before updating the installation. They add about 885 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
+The build fetches the three models over HTTPS and verifies pinned SHA-256 digests. The desktop verifies the model files again, keeps a read-only Windows handle that prevents in-place changes during use, and rejects corrupt or incomplete files. Quit Defri before updating the installation. They add about 1,485 MiB before compression. Compact builds can add these models from Settings → Downloads. No recordings, prompts or images are sent to the model host. Windows provides the voice for spoken replies.
 
 ## Window guidance
 
@@ -115,7 +124,7 @@ See [desktop checks](docs/Verification.md) and [runtime notices](docs/Runtime.tx
 
 ## Development
 
-Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`. For a smaller English-only distribution use `src-tauri/compact.json` instead. The Windows workflow packages all models and tests the installed speech worker with generated audio and a disposable window.
+Windows x64 builds use a recent Python 3, Node 24, stable Rust MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Run `npm ci` and `python scripts/runtime.py` from the repository root. The script fetches pinned assets, verifies SHA-256 digests and stages app-local dependencies. Use `npm run tauri -- dev --config src-tauri/production.json` for development. Package with `npm run tauri -- build --bundles nsis --config src-tauri/production.json`. For a smaller distribution that downloads the speech weights before first voice use use `src-tauri/compact.json` instead. The Windows workflow packages all models and tests the installed speech worker with generated audio and a disposable window.
 
 The browser preview from `npm run dev` has no desktop access. Use `npm run build` for type checking, `npx playwright install chromium` and `npm test` for browser tests, and `cargo test --locked --manifest-path src-tauri/Cargo.toml` for Rust tests. The Windows workflow adds generated speech, live local model requests, installation checks and Windows UI Automation.
 

@@ -1,4 +1,4 @@
-Defri 0.7 runtime notices
+Defri 0.8 runtime notices
 Streaming speech uses Vosk API 0.3.45 (Alpha Cephei Inc.) and
 vosk-model-small-en-us-0.15 under the Apache License 2.0 included below.
 Sources: https://github.com/alphacep/vosk-api and https://alphacephei.com/vosk/models
@@ -6,7 +6,62 @@ The Windows wheel includes the MinGW GCC runtime libraries (GPL with GCC
 Runtime Library Exception) and winpthreads. See https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
 and https://github.com/mingw-w64/mingw-w64/tree/master/mingw-w64-libraries/winpthreads.
 
-Speech recognition weights from OpenAI Whisper, small, quantized to GGML Q5_1.
+Final speech uses the Whisper large-v3-turbo model from OpenAI, converted to
+CTranslate2 INT8. https://huggingface.co/mukowaty/faster-whisper-int8
+https://huggingface.co/openai/whisper-large-v3-turbo
+
+The Python embeddable runtime includes its license under speech/LICENSE.txt.
+Wheel versions and hashes are pinned in scripts/speech.lock. Dependency notices
+are included in speech/packages. The runtime uses faster-whisper 1.2.1
+(https://github.com/SYSTRAN/faster-whisper) and CTranslate2 4.6.2
+(https://github.com/OpenNMT/CTranslate2).
+
+MIT License
+
+Copyright (c) 2018-     SYSTRAN.
+Copyright (c) 2019-     The OpenNMT Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License
+
+Copyright (c) 2023 SYSTRAN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Whisper large-v3-turbo
 
 MIT License
 
@@ -30,7 +85,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-whisper.cpp v1.9.2 and llama.cpp b13718.
+llama.cpp b13718.
 
 MIT License
 

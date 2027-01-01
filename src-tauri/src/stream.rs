@@ -438,7 +438,7 @@ mod tests {
             let retry = Command::new(&first).needs_second_pass(decoder.uncertain);
             let text = if retry {
                 let second = runtime.block_on(crate::model::transcribe(root.clone(), STANDARD.encode(pcm), "en".into())).unwrap();
-                reconcile(&first, &second).unwrap_or_else(|e| panic!("{file}: {first} / {second}: {e}"))
+                reconcile(&first, &second.text).unwrap_or_else(|e| panic!("{file}: {first} / {second:?}: {e}"))
             } else { first.clone() };
             let routes = Command::new(&text).direct();
             assert_eq!(routes, Command::new(expected).direct(), "{file}: {first} / {text}");
