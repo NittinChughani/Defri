@@ -1,0 +1,37 @@
+name: Validate online service
+on:
+  push:
+    branches: [online-probe]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate synthetic speech
+        shell: powershell
+        env:
+          DEFRI_TEST_WAV: ${{ runner.temp }}/voice.wav
+        run: ./tests/speech.ps1
+      - name: Test transcription and planning
+        shell: python
+        run: |
+          import json,wave,os,base64,time,urllib.request,urllib.error
+          from pathlib import Path
+          def send(path,data=b'',key=''):
+              start=time.time()
+              try:
+                  with urllib.request.urlopen(urllib.request.Request('https://defri-online.turnahead.workers.dev/'+path,data,headers={'Authorization':'Bearer '+key,'Content-Type':'application/octet-stream'}), timeout=25) as f:
+                      obj=json.load(f)
+                      if path!='session':print(path,str(obj)[:240],round(time.time()-start,2))
+                      return obj
+              except urllib.error.HTTPError as e:
+                  print(path,e.code,e.read()[:100])
+                  return {}
+          key=send('session')['token']
+          for suffix in ['.wav','.window.wav','.browser.wav','.negative.wav','.maximize.wav','.recycle.wav']:
+              with wave.open(str(Path(os.environ['RUNNER_TEMP'])/('voice'+suffix))) as w:
+                  send('speech?lang=en',w.readframes(w.getnframes()),key)
+          for image in [None,base64.b64encode(Path('public/touch.png').read_bytes()).decode()]:
+              send('plan',json.dumps(dict(prompt='describe the picture' if image else 'make the window bigger',labels=[],choices=None if image else ['1 Minimize','2 Maximize'],image=image)).encode(),key)
