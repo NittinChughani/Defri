@@ -1,0 +1,13 @@
+name: Resolve online dependencies
+on:
+  push:
+    branches: [online-lock]
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 > /dev/null
+      - run: git diff -- src-tauri/Cargo.lock | gzip | base64
