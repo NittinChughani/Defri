@@ -258,15 +258,11 @@ async fn transcribe(app: AppHandle, id: u64, audio: String, language: String, fi
     }
     state.timings.lock().unwrap().record("verification", started.elapsed(), result.is_ok());
     let final_words=result?;
-    let mismatch=first.as_deref().is_some_and(|caption| {
-        let request=crate::route::Request::new(caption);
-        // Punctuation and capitalisation in dictation are reviewed as literal
-        // content. A caption may veto a command, never replace the final text.
-        let literal=|s:&str|s.to_ascii_lowercase().starts_with("type ");
-        !(literal(&request.words) && literal(&final_words.text)) &&
-            crate::route::reconcile(caption,&final_words.text).is_err()
-    });
-    Ok(json!({"text":final_words.text,"review":final_words.review,"conflict":mismatch}))
+    use crate::route::{compare_caption,CaptionCheck};
+    let check=first.as_deref().map(|caption|compare_caption(caption,&final_words.text));
+    Ok(json!({"text":final_words.text,
+        "review":final_words.review || check==Some(CaptionCheck::Review),
+        "conflict":check==Some(CaptionCheck::Conflict)}))
 }
 #[tauri::command]
 async fn sample(target: Target, area: desktop::Area) -> Result<String> {

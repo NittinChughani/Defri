@@ -56,7 +56,17 @@ function spokenIntent(words: string) {
       /^(?:(?:hey defri|defri|can you|could you|please|just)[ ,]+)+/,
       "",
     );
-  if (/^(?:do not|don't|don’t|dont|never|stop|cancel|no|instead)\b/.test(text))
+  if (
+    /^(?:type |(?:take |write |create |make )?a? ?note |open notepad (?:and |then |and then )type )/.test(
+      text,
+    )
+  )
+    return "dictation";
+  if (
+    /^(?:stop|cancel|no|instead)\b/.test(text) ||
+    /\b(?:do not|don['’]?t|never|not|cancel|instead)\b/.test(text) ||
+    /(?:^|\s)(?:نہیں|مت)(?:[۔،.!?\s]|$)/u.test(text)
+  )
     return "negative";
   if (/^(?:open|launch|search|visit|start|go to)\b/.test(text)) return "launch";
   if (/^(?:how|why|when|what|which|where|explain)\b/.test(text))
@@ -340,6 +350,10 @@ function App() {
   const checkpoint = useRef<Checkpoint | null>(null);
   const [jobs, setJobs] = useState<{ prompt: string; note: string }[]>([]);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const calibration = useRef<{ key: string; floor: number } | null>(null);
+  const inputKey = JSON.stringify([prefs.device, prefs.processed]);
+  const [testing, setTesting] = useState(false);
+  const [testReport, setTestReport] = useState("");
   const permissions = {
     ...prefs.allow,
     inspect: prefs.window,
@@ -442,6 +456,8 @@ function App() {
     changed(0);
   }
   function invalidate() {
+    setTesting(false);
+    setTestReport("");
     seq.current++;
     unverified.current = false;
     checkpoint.current = null;
@@ -490,6 +506,7 @@ function App() {
     view("settings");
   }
   function back() {
+    stopTest();
     warn("");
     view(prefs.ready ? "idle" : "setup");
   }
@@ -503,6 +520,87 @@ function App() {
     patch({ ready: true });
     warn("");
     view("idle");
+  }
+  function stopTest() {
+    if (testing) invalidate();
+    setTestReport("");
+  }
+  async function testMic() {
+    if (testing) {
+      stopTest();
+      return;
+    }
+    if (!native || !prefs.mic || !packs[0]) return;
+    invalidate();
+    const now = seq.current;
+    setTesting(true);
+    setTestReport("Starting microphone…");
+    const finish = (message: string) => {
+      if (now !== seq.current) return;
+      invalidate();
+      setTestReport(message);
+    };
+    try {
+      await within(stopped.current, 2400);
+      if (now !== seq.current) return;
+      const token = await within(
+        invoke<number>("begin", { window: false }),
+        3000,
+      );
+      if (now !== seq.current) return;
+      id.current = token;
+      void invoke("prepare_speech", {
+        id: token,
+        language: prefs.language,
+      }).catch(() => {});
+      let floor = 0,
+        peak = 0;
+      rec.current = record({
+        hold: false,
+        device: prefs.device,
+        processed: prefs.processed,
+        ready: () => setTestReport("Stay quiet for one second…"),
+        calibrate: (value) => {
+          floor = value;
+          setTestReport("Speak now. Try “Don’t minimize the window.”");
+        },
+        meter: (v) => {
+          peak = Math.max(peak, v);
+        },
+        unfinished: () => true,
+        error: finish,
+        done: async (audio) => {
+          if (now !== seq.current) return;
+          rec.current = null;
+          setTestReport("Checking the recording…");
+          try {
+            const final = await within(
+              invoke<{ text: string; review: boolean }>("transcribe", {
+                id: token,
+                audio: audio(),
+                language: prefs.language,
+                first: null,
+              }),
+              30000,
+            );
+            if (now !== seq.current) return;
+            if (floor && peak > floor * 24 && !final.review)
+              calibration.current = { key: inputKey, floor };
+            const message =
+              peak <= floor * 24
+                ? "Low signal. Move closer or change inputs."
+                : final.review
+                  ? "Unclear words. Try another input or turn voice processing off."
+                  : "Microphone calibrated for this session.";
+            finish(message + " Heard “" + final.text + "”");
+          } catch (e) {
+            finish(String(e));
+          }
+        },
+      });
+    } catch (e) {
+      finish(String(e));
+    }
   }
   async function permission() {
     if (granting) return;
@@ -592,10 +690,14 @@ function App() {
           })
           .catch(() => {});
       refresh();
-      navigator.mediaDevices.addEventListener("devicechange", refresh);
+      const changed = () => {
+        calibration.current = null;
+        refresh();
+      };
+      navigator.mediaDevices.addEventListener("devicechange", changed);
       return () => {
         live = false;
-        navigator.mediaDevices.removeEventListener("devicechange", refresh);
+        navigator.mediaDevices.removeEventListener("devicechange", changed);
       };
     }
   }, [screen]);
@@ -811,7 +913,7 @@ function App() {
     const now = seq.current;
     view("listen");
     write("");
-    say("Listening");
+    say("Starting microphone…");
     let pending = Promise.resolve();
     let queued = 0;
     const streaming = prefs.language === "en";
@@ -833,18 +935,25 @@ function App() {
       const captureStart = performance.now();
       rec.current = record({
         hold,
+        ready: () => {
+          if (now === seq.current) say("Listening");
+        },
+        floor:
+          calibration.current?.key === inputKey
+            ? calibration.current.floor
+            : undefined,
         device: prefs.device,
         processed: prefs.processed,
         unfinished: () =>
-          /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch)$/i.test(
+          /\b(open|launch|start|go to|on|in|using|and|then|for|the|with|to|search|click|switch|not|don.t|never|please|do|can you|type|press|close|minimi[sz]e|maximi[sz]e)$/i.test(
             partial,
           ),
         meter: (v) => root.current?.style.setProperty("--level", String(v)),
         chunk: streaming
           ? (audio) => {
               if (streamFailed || now !== seq.current) return;
-              // Cap the stream backlog at ~1.5 seconds. The full PCM buffer
-              // remains intact for exactly one local recovery attempt.
+              // Drop delayed captions after ~1.5 seconds. Final recognition
+              // always has the separate complete PCM buffer.
               if (queued >= 12) {
                 sampleStage("queue", captureStart, false);
                 streamFailed = true;
@@ -960,24 +1069,36 @@ function App() {
             const finalIntent = spokenIntent(phrase);
             if (
               final.conflict ||
-              (finalIntent && [...hints].some((h) => h !== finalIntent)) ||
-              (hints.has("negative") && finalIntent !== "negative") ||
-              (hints.has("question") && finalIntent !== "question")
+              (finalIntent &&
+                [...hints].some(
+                  (h) =>
+                    h !== "question" &&
+                    h !== finalIntent &&
+                    !(
+                      h === "launch" &&
+                      finalIntent === "dictation" &&
+                      /^open notepad /i.test(phrase)
+                    ),
+                )) ||
+              (hints.has("negative") && finalIntent !== "negative")
             ) {
               write(phrase);
               throw Error(
                 "I heard a different action at the end. Which command did you mean?",
               );
             }
-            if (
-              finalIntent === "negative" ||
-              /(?:^|\s)(?:نہیں|مت)(?:\s|$)/u.test(phrase)
-            ) {
+            if (finalIntent === "negative") {
               throw Error(
                 "I heard a negative instruction. Nothing was run. Which command did you mean?",
               );
             }
-            await submit(phrase, now, streamFailed || final.review);
+            await submit(
+              phrase,
+              now,
+              streamFailed ||
+                final.review ||
+                (hints.has("question") && finalIntent !== "question"),
+            );
           } catch (e) {
             if (now === seq.current) {
               sampleStage(
@@ -1089,6 +1210,7 @@ function App() {
       onChange={(v) => {
         if (key === "mic" && v) void permission();
         else {
+          if (key === "mic") stopTest();
           patch({ [key]: v });
           if (key === "window" && !v) off();
         }
@@ -1210,6 +1332,7 @@ function App() {
             key={t}
             aria-pressed={tab === t}
             onClick={() => {
+              stopTest();
               tabTo(t);
               warn("");
             }}
@@ -1232,9 +1355,13 @@ function App() {
                 "Speech language",
                 "English shows live captions. All languages use local recognition.",
                 <select
+                  disabled={testing}
                   aria-label="Speech language"
                   value={prefs.language}
-                  onChange={(e) => patch({ language: e.target.value })}
+                  onChange={(e) => {
+                    stopTest();
+                    patch({ language: e.target.value });
+                  }}
                 >
                   <option value="en">English</option>
                   <option disabled={!packs[0]} value="ur">
@@ -1268,6 +1395,22 @@ function App() {
                 />,
               )}
             </section>
+            {prefs.mic && (
+              <section>
+                {row(
+                  "Test microphone",
+                  "Check the words without running any command.",
+                  <button disabled={!packs[0]} onClick={() => void testMic()}>
+                    {testing ? "Stop test" : "Calibrate"}
+                  </button>,
+                )}
+                {testReport && (
+                  <p role="status" dir="auto" className="caption">
+                    {testReport}
+                  </p>
+                )}
+              </section>
+            )}
             <details>
               <summary>Microphone options</summary>
               <p className="caption">
@@ -1280,13 +1423,26 @@ function App() {
               <section>
                 {row(
                   "Input device",
-                  "Reconnect and select a device here.",
+                  prefs.device &&
+                    !devices.some((d) => d.deviceId === prefs.device)
+                    ? "Selected input is disconnected."
+                    : "Use the Windows default or pick a microphone.",
                   <select
+                    disabled={testing}
                     aria-label="Input device"
                     value={prefs.device}
-                    onChange={(e) => patch({ device: e.target.value })}
+                    onChange={(e) => {
+                      stopTest();
+                      patch({ device: e.target.value });
+                    }}
                   >
                     <option value="">Windows default</option>
+                    {prefs.device &&
+                      !devices.some((d) => d.deviceId === prefs.device) && (
+                        <option value={prefs.device} disabled>
+                          Unavailable
+                        </option>
+                      )}
                     {devices.map((d, i) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.label || "Microphone " + (i + 1)}
@@ -1298,9 +1454,13 @@ function App() {
                   "Voice processing",
                   "Echo cancellation, noise suppression and automatic gain.",
                   <Toggle
+                    disabled={testing}
                     label="Voice processing"
                     value={prefs.processed}
-                    onChange={(processed) => patch({ processed })}
+                    onChange={(processed) => {
+                      stopTest();
+                      patch({ processed });
+                    }}
                   />,
                 )}
               </section>
@@ -1581,6 +1741,7 @@ function App() {
           <div>
             <b>{status}</b>
             {live && loop && <small>Hands-free</small>}
+            {live && !loop && draft && <small>Live preview</small>}
           </div>
           {live && <Wave active />}
           {screen === "waiting" && draft && (
@@ -1595,7 +1756,11 @@ function App() {
         </div>
         <small dir="auto" className="heard">
           {draft ||
-            (live ? "Speak now. Pause to finish." : "Press Esc to stop.")}
+            (live
+              ? status === "Listening"
+                ? "Speak now. Pause to finish."
+                : "Wait for Listening before you speak."
+              : "Press Esc to stop.")}
         </small>
       </div>
     );
