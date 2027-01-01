@@ -1,0 +1,12 @@
+name: Format the online client
+on:
+  push:
+    branches: [online-format]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustfmt --edition 2021 src-tauri/src/model.rs && gzip -c src-tauri/src/model.rs | base64
