@@ -22,7 +22,7 @@ jobs:
           def send(path,data=b'',key=''):
               start=time.time()
               try:
-                  with urllib.request.urlopen(urllib.request.Request('https://defri-online.turnahead.workers.dev/'+path,data,headers={'Authorization':'Bearer '+key,'Content-Type':'application/octet-stream'}), timeout=25) as f:
+                  with urllib.request.urlopen(urllib.request.Request('https://defri-online.turnahead.workers.dev/'+path,data,headers={'User-Agent':'Defri/0.9.0 (Windows x64)','Authorization':'Bearer '+key,'Content-Type':'application/octet-stream'}), timeout=25) as f:
                       obj=json.load(f)
                       if path!='session':print(path,str(obj)[:240],round(time.time()-start,2))
                       return obj
