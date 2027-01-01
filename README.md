@@ -42,7 +42,7 @@ Defri checks the window, display and named controls again when a review is appro
 
 ## Install
 
-Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The full installer includes English streaming, multilingual speech, local planning and vision. It can install the Microsoft WebView2 runtime if missing, which may need a network connection. No model manager, keys or account are needed to use Defri.
+Download **Defri Windows** from a successful [Desktop build](https://github.com/NittinChughani/Defri/actions/workflows/desktop.yml), extract the ZIP and run the x64 setup program. These development builds are unsigned. GitHub requires sign-in for workflow downloads. The full installer includes English streaming, multilingual speech, local planning and vision. Setup reuses the Microsoft WebView2 Runtime on your PC. If it is missing, setup needs internet access to download and run Microsoft’s bootstrapper silently. The WebView2 Runtime is separate from the bundled AI models. No model manager, keys or account are needed to use Defri.
 
 ## First launch
 
